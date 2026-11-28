@@ -26,7 +26,7 @@ Each CNI is described by one file in [catalog/](catalog). The controller and the
 
 ### Patch releases
 
-The `catalog-sync` workflow checks the upstream chart repositories every day. New patch releases go into a `catalog/patch` pull request that merges by itself once the checks pass, and merging it tags a patch release of the provider.
+A daily [Zuul](https://zuul.oss.vexxhost.dev) periodic job (see [zuul.d/](zuul.d)) checks the upstream chart repositories and runs [`hack/catalog-sync-pr.sh`](hack/catalog-sync-pr.sh). New patch releases go into a `catalog/patch` pull request that merges by itself once the checks pass, and merging it tags a patch release of the provider.
 
 ### New minor versions
 
