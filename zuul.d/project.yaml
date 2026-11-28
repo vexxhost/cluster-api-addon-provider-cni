@@ -1,0 +1,4 @@
+- project:
+    periodic:
+      jobs:
+        - cluster-api-addon-provider-cni-catalog-sync

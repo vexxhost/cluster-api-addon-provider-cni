@@ -1,0 +1,12 @@
+- hosts: all
+  roles:
+    - ensure-go
+  tasks:
+    - name: Open or update the catalog-sync pull requests
+      ansible.builtin.command: hack/catalog-sync-pr.sh
+      args:
+        chdir: "{{ zuul.project.src_dir }}"
+      environment:
+        GITHUB_REPOSITORY: "{{ zuul.project.name }}"
+        GH_TOKEN_FILE: "{{ github_app_token_file | default(ansible_user_dir ~ '/.github-app-token') }}"
+        PATH: "{{ go_install_dir | default('/usr/local') }}/go/bin:{{ ansible_env.PATH }}"
