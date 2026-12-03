@@ -1,0 +1,31 @@
+# The mirror adoption spec pulls Cilium from a plain HTTP registry on port
+# 5000 of the node, under the flattened image names magnum-cluster-api uses
+# for mirrors.
+- hosts: all
+  tasks:
+    - name: Start the registry
+      ansible.builtin.command: docker run -d --restart=always -p 5000:5000 --name mirror registry:2
+
+    - name: Wait for the registry
+      ansible.builtin.uri:
+        url: http://127.0.0.1:5000/v2/
+      register: _registry
+      until: _registry.status == 200
+      retries: 30
+      delay: 2
+
+    - name: Install crane
+      ansible.builtin.command: go install github.com/google/go-containerregistry/cmd/crane@v0.22.1
+      environment: "{{ capi_cni_environment }}"
+
+    - name: Copy the Cilium images to the registry
+      ansible.builtin.command:
+        argv:
+          - crane
+          - copy
+          - --platform=linux/amd64
+          - --insecure
+          - "quay.io/cilium/{{ item.0 }}:{{ item.1 }}"
+          - "127.0.0.1:5000/cilium-{{ item.0 }}:{{ item.1 }}"
+      environment: "{{ capi_cni_environment }}"
+      loop: "{{ ['cilium', 'operator-generic'] | product(['v1.15.3', 'v1.15.19']) | list }}"

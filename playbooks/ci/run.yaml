@@ -1,0 +1,7 @@
+- hosts: all
+  tasks:
+    - name: Run make {{ capi_cni_make_target }}
+      ansible.builtin.command:
+        argv: "{{ ['make', capi_cni_make_target] + (capi_cni_make_args | default([])) }}"
+        chdir: "{{ zuul.project.src_dir }}"
+      environment: "{{ capi_cni_environment | combine(capi_cni_make_env | default({})) }}"

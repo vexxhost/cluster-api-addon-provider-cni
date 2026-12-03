@@ -1,0 +1,11 @@
+- hosts: all
+  tasks:
+    - name: Look for e2e artifacts
+      ansible.builtin.stat:
+        path: "{{ ansible_user_dir }}/{{ zuul.project.src_dir }}/_artifacts"
+      register: _artifacts
+
+    - name: Collect e2e artifacts
+      when: _artifacts.stat.exists
+      ansible.builtin.command:
+        argv: [cp, -a, "{{ ansible_user_dir }}/{{ zuul.project.src_dir }}/_artifacts", "{{ ansible_user_dir }}/zuul-output/logs/artifacts"]
