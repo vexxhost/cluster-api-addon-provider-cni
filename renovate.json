@@ -1,6 +1,7 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["github>vexxhost/.github"],
+  "postUpdateOptions": ["gomodTidy"],
   "packageRules": [
     {
       "description": "Update all Cluster API modules together.",
@@ -21,8 +22,21 @@
       "enabled": false
     },
     {
+      "description": "Helm follows the Kubernetes libraries Cluster API pins: a Helm minor release moves to newer ones, so only take patch updates.",
+      "matchDatasources": ["go"],
+      "matchPackageNames": ["helm.sh/helm/v3"],
+      "matchUpdateTypes": ["major", "minor"],
+      "enabled": false
+    },
+    {
+      "description": "A new major version of a Go module has a new import path and API, so it is a code change, not a dependency update.",
+      "matchDatasources": ["go"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    },
+    {
       "description": "Build with the Go minor version Cluster API uses (go.mod, workflows and the golang image); only take patch updates on their own.",
-      "matchPackageNames": ["go", "golang"],
+      "matchDepNames": ["go", "golang"],
       "matchUpdateTypes": ["major", "minor"],
       "enabled": false
     }
