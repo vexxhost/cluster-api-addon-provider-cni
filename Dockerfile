@@ -6,7 +6,9 @@ FROM --platform=$BUILDPLATFORM golang:1.26@sha256:dd1390438221f8eeb6ac8d2c298a22
 WORKDIR /workspace
 
 COPY go.mod go.sum ./
-RUN --mount=type=cache,target=/go/pkg/mod go mod download
+# Retry transient errors from the module proxy.
+RUN --mount=type=cache,target=/go/pkg/mod \
+    go mod download || (sleep 10 && go mod download) || (sleep 30 && go mod download)
 
 COPY . .
 ARG TARGETOS
