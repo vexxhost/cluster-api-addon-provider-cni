@@ -42,11 +42,11 @@ for mode in patch minor; do
   if [ "$mode" = patch ]; then
     title="Update the catalog to the latest CNI patch releases"
     label="catalog/patch"
-    note="The catalog workflow installs every updated minor and upgrades to it from the previous minor. This pull request merges once the checks pass."
+    note="The catalog e2e job installs every updated minor and upgrades to it from the previous minor. This pull request merges once the checks pass."
   else
     title="Add new CNI minor versions to the catalog"
     label="catalog/minor"
-    note="Each new minor copies the Kubernetes range of the previous one. Check it against the linked compatibility page and fix it before merging. The catalog workflow installs every new minor on the newest Kubernetes version in its range and upgrades to it from the previous minor."
+    note="Each new minor copies the Kubernetes range of the previous one. Check it against the linked compatibility page and fix it before merging. The catalog e2e job installs every new minor on the newest Kubernetes version in its range and upgrades to it from the previous minor."
   fi
 
   git checkout -q -B "$branch" FETCH_HEAD

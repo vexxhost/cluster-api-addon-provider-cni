@@ -66,7 +66,7 @@ Each CNI is one YAML file compiled into the controller:
 - a values template, rendered with the Cluster, the generic fields and the version;
 - for every minor version: its latest patch, the Kubernetes versions upstream tests it with (with a link to the source), and optionally which versions it can be upgraded from.
 
-The catalog is the only way to configure a CNI, and the controller and the hooks read nothing else. A daily workflow reads the upstream chart repositories with the Helm SDK: new patches are merged automatically once the end-to-end tests pass and released as a patch release of the provider, while new minors open a pull request for a person to confirm their Kubernetes range.
+The catalog is the only way to configure a CNI, and the controller and the hooks read nothing else. A daily job reads the upstream chart repositories with the Helm SDK: new patches are merged automatically once the end-to-end tests pass and released as a patch release of the provider, while new minors open a pull request for a person to confirm their Kubernetes range.
 
 ### Controller
 
