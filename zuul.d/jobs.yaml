@@ -15,3 +15,111 @@
         contents: write
         pull_requests: write
       go_version: "1.26.11"
+
+- job:
+    name: cluster-api-addon-provider-cni-base
+    abstract: true
+    description: |
+      Base job: installs Go (and Docker when ``capi_cni_docker`` is set) and
+      runs ``make <capi_cni_make_target> <capi_cni_make_args>``. e2e
+      artifacts are kept with the job logs.
+    pre-run: playbooks/ci/pre.yaml
+    run: playbooks/ci/run.yaml
+    post-run: playbooks/ci/post.yaml
+    vars:
+      go_version: "1.26.11"
+      capi_cni_environment:
+        PATH: "/usr/local/go/bin:{{ ansible_user_dir }}/go/bin:{{ ansible_env.PATH }}"
+        ARTIFACTS: "{{ ansible_user_dir }}/{{ zuul.project.src_dir }}/_artifacts"
+
+- job:
+    name: cluster-api-addon-provider-cni-lint
+    parent: cluster-api-addon-provider-cni-base
+    vars:
+      capi_cni_make_target: lint
+
+- job:
+    name: cluster-api-addon-provider-cni-verify
+    parent: cluster-api-addon-provider-cni-base
+    vars:
+      capi_cni_make_target: verify
+
+- job:
+    name: cluster-api-addon-provider-cni-test
+    parent: cluster-api-addon-provider-cni-base
+    vars:
+      capi_cni_make_target: test
+
+- job:
+    name: cluster-api-addon-provider-cni-build
+    parent: cluster-api-addon-provider-cni-base
+    vars:
+      capi_cni_docker: true
+      capi_cni_make_target: docker-build
+
+- job:
+    name: cluster-api-addon-provider-cni-e2e
+    parent: cluster-api-addon-provider-cni-base
+    abstract: true
+    description: |
+      Runs one e2e spec on kind and CAPD, selected with ``capi_cni_e2e_focus``.
+    timeout: 7200
+    nodeset:
+      nodes:
+        - name: ubuntu-noble
+          label: ubuntu-noble-16
+    vars:
+      capi_cni_docker: true
+      capi_cni_make_target: test-e2e
+      capi_cni_make_args:
+        - "GINKGO_FOCUS=\\[{{ capi_cni_e2e_focus }}\\]"
+
+- job:
+    name: cluster-api-addon-provider-cni-e2e-cilium
+    parent: cluster-api-addon-provider-cni-e2e
+    vars:
+      capi_cni_e2e_focus: Cilium
+
+- job:
+    name: cluster-api-addon-provider-cni-e2e-calico-chained
+    parent: cluster-api-addon-provider-cni-e2e
+    vars:
+      capi_cni_e2e_focus: Calico-Chained
+
+- job:
+    name: cluster-api-addon-provider-cni-e2e-kcp
+    parent: cluster-api-addon-provider-cni-e2e
+    vars:
+      capi_cni_e2e_focus: KCP
+
+- job:
+    name: cluster-api-addon-provider-cni-e2e-adoption-cilium
+    parent: cluster-api-addon-provider-cni-e2e
+    vars:
+      capi_cni_e2e_focus: Adoption-Cilium
+
+- job:
+    name: cluster-api-addon-provider-cni-e2e-adoption-cilium-mirror
+    parent: cluster-api-addon-provider-cni-e2e
+    pre-run: playbooks/ci/mirror.yaml
+    vars:
+      capi_cni_e2e_focus: Adoption-Cilium-Mirror
+      capi_cni_make_env:
+        E2E_MIRROR: "true"
+
+- job:
+    name: cluster-api-addon-provider-cni-e2e-adoption-calico
+    parent: cluster-api-addon-provider-cni-e2e
+    vars:
+      capi_cni_e2e_focus: Adoption-Calico
+
+- job:
+    name: cluster-api-addon-provider-cni-e2e-catalog
+    parent: cluster-api-addon-provider-cni-e2e
+    description: |
+      Runs the catalog e2e spec for every catalog minor the change adds or
+      changes, one after the other.
+    timeout: 10800
+    files:
+      - ^catalog/[^/]+\.yaml$
+    run: playbooks/ci/catalog.yaml

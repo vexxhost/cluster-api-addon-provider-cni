@@ -19,7 +19,7 @@ flowchart LR
   hooks -- reads status, announces next version --> cni
 ```
 
-- **The catalog** is compiled into the controller. For every CNI minor version it lists the latest patch, the Kubernetes versions upstream tests it against, and the versions it can be upgraded from, plus any chart that must provide CRDs first. A daily workflow keeps the patches current.
+- **The catalog** is compiled into the controller. For every CNI minor version it lists the latest patch, the Kubernetes versions upstream tests it against, and the versions it can be upgraded from, plus any chart that must provide CRDs first. A daily job keeps the patches current.
 - **The controller** reads the Cluster's Kubernetes version, resolves the target CNI version, and writes one `HelmReleaseProxy` per cluster for the next step on the way there. When CAAPH reports the release deployed, it takes the next step.
 - **The hooks** (optional) hold each control plane step of a Kubernetes upgrade until the CNI supports the new version, and hold the workers while the CNI rolls out.
 
@@ -139,7 +139,7 @@ make verify     # generated files are up to date
 make test-e2e   # kind + CAPD end-to-end tests, needs Docker
 ```
 
-`GINKGO_FOCUS` runs one e2e spec, for example `make test-e2e GINKGO_FOCUS='\[Adoption-Cilium\]'`. See [CONTRIBUTING.md](CONTRIBUTING.md) for changes to the catalog and [docs/proposal.md](docs/proposal.md) for the design.
+`GINKGO_FOCUS` runs one e2e spec, for example `make test-e2e GINKGO_FOCUS='\[Adoption-Cilium\]'`. Pull requests run every check and e2e spec in [Zuul](https://zuul.oss.vexxhost.dev/t/oss/project/github.com/vexxhost/cluster-api-addon-provider-cni), as defined in [zuul.d/](zuul.d). See [CONTRIBUTING.md](CONTRIBUTING.md) for changes to the catalog and [docs/proposal.md](docs/proposal.md) for the design.
 
 ## License
 

@@ -265,7 +265,7 @@ func agentImage(s *cniSpec) string {
 }
 
 // The mirror spec needs a registry on port 5000 of the host holding the
-// Cilium images under magnum-cluster-api's flattened names; the e2e workflow
+// Cilium images under magnum-cluster-api's flattened names; the Zuul job
 // starts it and sets E2E_MIRROR.
 var _ = Describe("Adopting Cilium pulled from a registry mirror [Adoption-Cilium-Mirror]", func() {
 	var s *cniSpec
