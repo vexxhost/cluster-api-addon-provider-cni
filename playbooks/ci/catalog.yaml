@@ -1,0 +1,14 @@
+# Runs the catalog e2e spec for every catalog minor this change adds or
+# changes, compared with the target branch on GitHub.
+- hosts: all
+  tasks:
+    - name: Fetch the target branch
+      ansible.builtin.command:
+        argv: [git, fetch, "https://github.com/{{ zuul.project.name }}.git", "{{ zuul.branch }}"]
+        chdir: "{{ zuul.project.src_dir }}"
+
+    - name: Run the catalog e2e spec for every changed minor
+      ansible.builtin.command:
+        argv: [hack/catalog-e2e.sh, FETCH_HEAD]
+        chdir: "{{ zuul.project.src_dir }}"
+      environment: "{{ capi_cni_environment }}"

@@ -1,0 +1,25 @@
+# Prepares a node for the make targets: Go, a C toolchain for the race
+# detector, and for jobs that build images or run kind, Docker.
+- hosts: all
+  roles:
+    - ensure-go
+    - role: ensure-docker
+      when: capi_cni_docker | default(false) | bool
+  tasks:
+    - name: Install a C toolchain for the race detector
+      become: true
+      ansible.builtin.apt:
+        name: build-essential
+
+    # CAPD runs every workload cluster node as a container, so raise the
+    # inotify limits like the Cluster API e2e jobs do.
+    - name: Raise inotify limits
+      when: capi_cni_docker | default(false) | bool
+      become: true
+      ansible.posix.sysctl:
+        name: "{{ item.name }}"
+        value: "{{ item.value }}"
+        sysctl_set: true
+      loop:
+        - {name: fs.inotify.max_user_watches, value: "1048576"}
+        - {name: fs.inotify.max_user_instances, value: "8192"}

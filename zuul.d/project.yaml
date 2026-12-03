@@ -1,4 +1,17 @@
 - project:
+    check:
+      jobs:
+        - cluster-api-addon-provider-cni-lint
+        - cluster-api-addon-provider-cni-verify
+        - cluster-api-addon-provider-cni-test
+        - cluster-api-addon-provider-cni-build
+        - cluster-api-addon-provider-cni-e2e-cilium
+        - cluster-api-addon-provider-cni-e2e-calico-chained
+        - cluster-api-addon-provider-cni-e2e-kcp
+        - cluster-api-addon-provider-cni-e2e-adoption-cilium
+        - cluster-api-addon-provider-cni-e2e-adoption-cilium-mirror
+        - cluster-api-addon-provider-cni-e2e-adoption-calico
+        - cluster-api-addon-provider-cni-e2e-catalog
     periodic:
       jobs:
         - cluster-api-addon-provider-cni-catalog-sync
