@@ -23,3 +23,16 @@
       loop:
         - {name: fs.inotify.max_user_watches, value: "1048576"}
         - {name: fs.inotify.max_user_instances, value: "8192"}
+
+    # Fetch the modules up front, retrying transient errors from the module
+    # proxy, so that the make targets only read the module cache.
+    - name: Download Go modules
+      ansible.builtin.command: go mod download
+      args:
+        chdir: "{{ zuul.project.src_dir }}"
+      environment:
+        PATH: "{{ go_install_dir | default('/usr/local') }}/go/bin:{{ ansible_env.PATH }}"
+      register: _go_mod_download
+      until: _go_mod_download.rc == 0
+      retries: 3
+      delay: 10
