@@ -1,4 +1,7 @@
 - project:
+    check:
+      jobs:
+        - noop
     periodic:
       jobs:
         - cluster-api-addon-provider-cni-catalog-sync
