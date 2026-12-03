@@ -9,7 +9,7 @@
       versions for review. The parent job provides an installation token for
       this repository that can push and open pull requests.
     branches: ^main$
-    run: zuul.d/playbooks/catalog-sync.yaml
+    run: playbooks/catalog-sync.yaml
     vars:
       github_app_token_permissions:
         contents: write
