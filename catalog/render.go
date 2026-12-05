@@ -40,6 +40,9 @@ type RenderInput struct {
 	// IPv4PodCIDRs and IPv6PodCIDRs are the pod networks.
 	IPv4PodCIDRs []string
 	IPv6PodCIDRs []string
+	// ExplicitPodCIDRs is true when spec.podCIDRs was set explicitly on the
+	// ClusterCNI rather than defaulted from the Cluster.
+	ExplicitPodCIDRs bool
 	// ServiceCIDRs are the service networks of the Cluster.
 	ServiceCIDRs []string
 	// ImageRepository is a registry mirror for the CNI images, or empty.

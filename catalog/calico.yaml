@@ -4,9 +4,9 @@
 # manifest-based install in kube-system by itself (moving it to
 # calico-system), as long as the operator runs the same Calico version, which
 # is what the controller installs first when it adopts an existing Calico.
-# The values leave the IP pools unset: on a new cluster the operator derives
-# them from the kubeadm pod subnet, and on an adopted one it keeps the pools
-# it finds.
+# The values leave the IP pools unset unless spec.podCIDRs is explicitly set:
+# on a new kubeadm cluster the operator derives them from the pod subnet, and
+# on an adopted one it keeps the pools it finds.
 type: calico
 chart:
   repoURL: https://docs.tigera.io/calico/charts
@@ -27,6 +27,19 @@ detect:
     namespace: calico-system
     name: calico-node
     container: calico-node
+# Helm --wait only waits for the tigera-operator Deployment, not for the
+# operator to roll out calico-node or finish migrating a manifest-based
+# install out of kube-system.
+rollout:
+  workload:
+    kind: DaemonSet
+    namespace: calico-system
+    name: calico-node
+    container: calico-node
+  absent:
+    - kind: DaemonSet
+      namespace: kube-system
+      name: calico-node
 # From Calico 3.32 the chart no longer carries the CRDs of the resources it
 # creates. Upstream renders this chart and applies it with kubectl before
 # installing the operator, and the controller does the same. Up to 3.31 they
@@ -46,9 +59,20 @@ valuesTemplate: |
     {{- with .ImageRepository }}
     registry: {{ trimSuffix "/" . }}/
     {{- end }}
-    {{- if .KubeProxyReplacement }}
+    {{- if or .KubeProxyReplacement (and .ExplicitPodCIDRs (or .IPv4PodCIDRs .IPv6PodCIDRs)) }}
     calicoNetwork:
+      {{- if .KubeProxyReplacement }}
       linuxDataplane: BPF
+      {{- end }}
+      {{- if and .ExplicitPodCIDRs (or .IPv4PodCIDRs .IPv6PodCIDRs) }}
+      ipPools:
+        {{- range .IPv4PodCIDRs }}
+        - cidr: {{ . | quote }}
+        {{- end }}
+        {{- range .IPv6PodCIDRs }}
+        - cidr: {{ . | quote }}
+        {{- end }}
+      {{- end }}
     {{- end }}
   {{- with .ImageRepository }}
   tigeraOperator:
@@ -60,6 +84,18 @@ valuesTemplate: |
     port: {{ .APIServerPort | quote }}
   {{- end }}
 minors:
+  - minor: "3.26"
+    version: v3.26.5
+    kubernetes: ">= 1.24.0-0, < 1.29.0-0"
+    compatibilitySource: https://docs.tigera.io/calico/3.26/getting-started/kubernetes/requirements
+  - minor: "3.27"
+    version: v3.27.5
+    kubernetes: ">= 1.27.0-0, < 1.30.0-0"
+    compatibilitySource: https://docs.tigera.io/calico/3.27/getting-started/kubernetes/requirements
+  - minor: "3.28"
+    version: v3.28.5
+    kubernetes: ">= 1.27.0-0, < 1.31.0-0"
+    compatibilitySource: https://docs.tigera.io/calico/3.28/getting-started/kubernetes/requirements
   - minor: "3.29"
     version: v3.29.7
     kubernetes: ">= 1.29.0-0, < 1.33.0-0"

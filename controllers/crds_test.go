@@ -17,12 +17,14 @@ limitations under the License.
 package controllers
 
 import (
+	"context"
 	"testing"
 
 	"github.com/Masterminds/semver/v3"
 	. "github.com/onsi/gomega"
 
 	"github.com/vexxhost/cluster-api-addon-provider-cni/catalog"
+	"github.com/vexxhost/cluster-api-addon-provider-cni/internal/charts"
 )
 
 // TestCRDObjects checks the CRDs come from wherever each version keeps them.
@@ -50,7 +52,7 @@ func TestCRDObjects(t *testing.T) {
 			g := NewWithT(t)
 			r := &ClusterCNIReconciler{}
 			cat := catalogs[tt.cni]
-			objs, err := r.crdObjects(cat.Chart.RepoURL, cat, semver.MustParse(tt.version), kube)
+			objs, err := r.crdObjects(context.Background(), cat.Chart.RepoURL, cat, semver.MustParse(tt.version), kube, charts.FetchOptions{})
 			g.Expect(err).ToNot(HaveOccurred())
 			var names []string
 			for _, o := range objs {

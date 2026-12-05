@@ -18,6 +18,7 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/Masterminds/semver/v3"
@@ -27,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/discovery"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -37,6 +39,93 @@ import (
 
 	"github.com/vexxhost/cluster-api-addon-provider-cni/catalog"
 )
+
+// errInvalidImageVersion marks a permanent failure to parse a CNI version from
+// a running container image tag, as opposed to transient workload API errors.
+var errInvalidImageVersion = errors.New("invalid CNI image version")
+
+// kubeVersions summarizes the Kubernetes versions currently running across a
+// workload cluster's API server and nodes.
+type kubeVersions struct {
+	// floor is the oldest Kubernetes version running anywhere in the cluster.
+	floor *semver.Version
+	// ceiling is the newest Kubernetes version running anywhere in the cluster.
+	ceiling *semver.Version
+	// controlPlaneFloor is the oldest Kubernetes version running on any control
+	// plane node or the API server.
+	controlPlaneFloor *semver.Version
+	// nodeCount is the number of Node objects currently registered in the
+	// workload cluster.
+	nodeCount int
+}
+
+// clusterKubernetesVersions returns the Kubernetes version bounds of a
+// workload cluster by combining its API server version with all Node kubelet
+// versions. Using the node versions prevents HA control plane load balancers
+// or lagging workers from skewing CNI compatibility decisions.
+func (r *ClusterCNIReconciler) clusterKubernetesVersions(ctx context.Context, key client.ObjectKey) (kubeVersions, error) {
+	cfg, err := r.ClusterCache.GetRESTConfig(ctx, key)
+	if err != nil {
+		return kubeVersions{}, err
+	}
+	dc, err := discovery.NewDiscoveryClientForConfig(cfg)
+	if err != nil {
+		return kubeVersions{}, err
+	}
+	info, err := dc.ServerVersion()
+	if err != nil {
+		return kubeVersions{}, fmt.Errorf("reading the workload cluster version: %w", err)
+	}
+	serverVer, err := semver.NewVersion(info.GitVersion)
+	if err != nil {
+		return kubeVersions{}, fmt.Errorf("parsing the workload cluster version %q: %w", info.GitVersion, err)
+	}
+
+	c, err := r.ClusterCache.GetUncachedClient(ctx, key)
+	if err != nil {
+		return kubeVersions{}, err
+	}
+	nodes := &corev1.NodeList{}
+	if err := c.List(ctx, nodes); err != nil {
+		return kubeVersions{}, fmt.Errorf("listing workload cluster nodes: %w", err)
+	}
+
+	kv := kubeVersions{
+		floor:     serverVer,
+		ceiling:   serverVer,
+		nodeCount: len(nodes.Items),
+	}
+	for i := range nodes.Items {
+		n := &nodes.Items[i]
+		v, err := semver.NewVersion(n.Status.NodeInfo.KubeletVersion)
+		if err != nil {
+			continue
+		}
+		if release(v).LessThan(release(kv.floor)) {
+			kv.floor = v
+		}
+		if release(v).GreaterThan(release(kv.ceiling)) {
+			kv.ceiling = v
+		}
+		if isControlPlaneNode(n) {
+			if kv.controlPlaneFloor == nil || release(v).LessThan(release(kv.controlPlaneFloor)) {
+				kv.controlPlaneFloor = v
+			}
+		}
+	}
+	if kv.controlPlaneFloor == nil {
+		kv.controlPlaneFloor = serverVer
+	} else if release(serverVer).LessThan(release(kv.controlPlaneFloor)) {
+		kv.controlPlaneFloor = serverVer
+	}
+	return kv, nil
+}
+
+func isControlPlaneNode(n *corev1.Node) bool {
+	_, cp := n.Labels["node-role.kubernetes.io/control-plane"]
+	_, master := n.Labels["node-role.kubernetes.io/master"]
+	return cp || master
+}
 
 // detect returns the version of a CNI installed without this controller, or
 // nil when there is none.
@@ -72,13 +161,114 @@ func (r *ClusterCNIReconciler) detect(ctx context.Context, key client.ObjectKey,
 			if container.Name == d.Container {
 				v, err := imageVersion(container.Image)
 				if err != nil {
-					return nil, fmt.Errorf("found %s %s/%s but cannot read its version: %w", d.Kind, d.Namespace, d.Name, err)
+					return nil, fmt.Errorf("found %s %s/%s but cannot read its version: %w (%w)", d.Kind, d.Namespace, d.Name, err, errInvalidImageVersion)
 				}
 				return v, nil
 			}
 		}
 	}
 	return nil, nil
+}
+
+// checkRollout verifies that an operator-managed CNI finished migrating and
+// rolling out to expected in the workload cluster.
+func (r *ClusterCNIReconciler) checkRollout(ctx context.Context, key client.ObjectKey, cat *catalog.Catalog, expected *semver.Version, adopting bool, nodeCount int) (bool, string, error) {
+	if cat.Rollout == nil {
+		return true, "", nil
+	}
+	c, err := r.ClusterCache.GetUncachedClient(ctx, key)
+	if err != nil {
+		return false, "", err
+	}
+	if adopting {
+		for _, a := range cat.Rollout.Absent {
+			objKey := client.ObjectKey{Namespace: a.Namespace, Name: a.Name}
+			var obj client.Object
+			switch a.Kind {
+			case "DaemonSet":
+				obj = &appsv1.DaemonSet{}
+			case "Deployment":
+				obj = &appsv1.Deployment{}
+			}
+			err := c.Get(ctx, objKey, obj)
+			if err == nil {
+				return false, fmt.Sprintf("waiting for %s %s/%s to be removed", a.Kind, a.Namespace, a.Name), nil
+			}
+			if ignoreNotFound(err) != nil {
+				return false, "", err
+			}
+		}
+	}
+
+	w := cat.Rollout.Workload
+	objKey := client.ObjectKey{Namespace: w.Namespace, Name: w.Name}
+	var (
+		spec       corev1.PodSpec
+		rolledOut  bool
+		statusDesc string
+	)
+	switch w.Kind {
+	case "DaemonSet":
+		ds := &appsv1.DaemonSet{}
+		if err := c.Get(ctx, objKey, ds); err != nil {
+			if ignoreNotFound(err) == nil {
+				return false, fmt.Sprintf("waiting for %s %s/%s to be created", w.Kind, w.Namespace, w.Name), nil
+			}
+			return false, "", err
+		}
+		spec = ds.Spec.Template.Spec
+		hasExpectedPods := nodeCount == 0 || ds.Status.DesiredNumberScheduled > 0
+		rolledOut = ds.Status.ObservedGeneration == ds.Generation &&
+			hasExpectedPods &&
+			ds.Status.UpdatedNumberScheduled == ds.Status.DesiredNumberScheduled &&
+			ds.Status.NumberAvailable == ds.Status.DesiredNumberScheduled &&
+			ds.Status.NumberUnavailable == 0
+		statusDesc = fmt.Sprintf("%d/%d available, %d/%d updated",
+			ds.Status.NumberAvailable, ds.Status.DesiredNumberScheduled,
+			ds.Status.UpdatedNumberScheduled, ds.Status.DesiredNumberScheduled)
+	case "Deployment":
+		deploy := &appsv1.Deployment{}
+		if err := c.Get(ctx, objKey, deploy); err != nil {
+			if ignoreNotFound(err) == nil {
+				return false, fmt.Sprintf("waiting for %s %s/%s to be created", w.Kind, w.Namespace, w.Name), nil
+			}
+			return false, "", err
+		}
+		spec = deploy.Spec.Template.Spec
+		desired := int32(1)
+		if deploy.Spec.Replicas != nil {
+			desired = *deploy.Spec.Replicas
+		}
+		rolledOut = deploy.Status.ObservedGeneration == deploy.Generation &&
+			desired > 0 &&
+			deploy.Status.Replicas == desired &&
+			deploy.Status.UpdatedReplicas == desired &&
+			deploy.Status.AvailableReplicas == desired &&
+			deploy.Status.ReadyReplicas == desired
+		statusDesc = fmt.Sprintf("%d/%d available, %d/%d updated, %d total",
+			deploy.Status.AvailableReplicas, desired,
+			deploy.Status.UpdatedReplicas, desired,
+			deploy.Status.Replicas)
+	}
+
+	foundContainer := false
+	for _, container := range spec.Containers {
+		if container.Name == w.Container {
+			foundContainer = true
+			if imgVer, err := imageVersion(container.Image); err == nil && !release(imgVer).Equal(release(expected)) {
+				return false, fmt.Sprintf("waiting for %s %s/%s to update from %s to %s",
+					w.Kind, w.Namespace, w.Name, cat.Format(imgVer), cat.Format(expected)), nil
+			}
+			break
+		}
+	}
+	if !foundContainer {
+		return false, fmt.Sprintf("container %q not found in %s %s/%s", w.Container, w.Kind, w.Namespace, w.Name), nil
+	}
+	if !rolledOut {
+		return false, fmt.Sprintf("waiting for %s %s/%s rollout (%s)", w.Kind, w.Namespace, w.Name, statusDesc), nil
+	}
+	return true, "", nil
 }
 
 // imageVersion returns the version in an image tag, such as v1.15.3 in

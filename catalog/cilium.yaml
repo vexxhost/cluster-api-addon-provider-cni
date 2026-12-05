@@ -35,12 +35,16 @@ valuesTemplate: |
   ipv6:
     enabled: true
   {{- end }}
+  {{- if and .IPv6PodCIDRs (not .IPv4PodCIDRs) }}
+  ipv4:
+    enabled: false
+  {{- end }}
   {{- if .KubeProxyReplacement }}
   kubeProxyReplacement: true
   k8sServiceHost: {{ .APIServerHost | quote }}
   k8sServicePort: {{ .APIServerPort }}
   {{- end }}
-  {{- with .ImageRepository }}
+  {{- with trimSuffix "/" .ImageRepository }}
   image:
     repository: {{ . }}/cilium
     useDigest: false

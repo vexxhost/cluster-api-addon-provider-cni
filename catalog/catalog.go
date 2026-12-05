@@ -48,6 +48,11 @@ type Catalog struct {
 	// Detect lists workloads whose container image tag gives the version of
 	// a CNI that was installed without this controller. The first match wins.
 	Detect []DetectTarget `json:"detect"`
+	// Rollout optionally verifies that the CNI dataplane finished rolling out
+	// to the step's version after Helm reports the release deployed.
+	// Operator-based CNIs need this because Helm only waits for the operator
+	// Deployment.
+	Rollout *RolloutCheck `json:"rollout,omitempty"`
 	// CRDChart is an optional chart with CRDs that must be installed before
 	// the main chart, at the same version.
 	CRDChart *CRDChart `json:"crdChart,omitempty"`
@@ -106,6 +111,25 @@ type DetectTarget struct {
 	Container string `json:"container"`
 }
 
+// RolloutCheck verifies that an operator-managed CNI finished migrating and
+// rolling out to the target version after Helm reports the release deployed.
+type RolloutCheck struct {
+	// Workload is the DaemonSet or Deployment whose pods run the CNI at the
+	// target version.
+	Workload DetectTarget `json:"workload"`
+	// Absent lists workloads that must be gone before an adoption completes,
+	// such as a manifest-based DaemonSet migrated by an operator.
+	Absent []WorkloadRef `json:"absent,omitempty"`
+}
+
+// WorkloadRef identifies a DaemonSet or Deployment in a workload cluster.
+type WorkloadRef struct {
+	// Kind is DaemonSet or Deployment.
+	Kind      string `json:"kind"`
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+}
+
 // Minor is one minor version of a CNI.
 type Minor struct {
 	// Minor is the minor version, e.g. "1.16".
@@ -135,6 +159,27 @@ type Catalogs map[string]*Catalog
 // Builtin returns the catalogs compiled into the binary.
 func Builtin() (Catalogs, error) {
 	return Load(builtin)
+}
+
+// LoadWithOverrides returns the built-in catalogs merged with any *.yaml
+// catalog files at the root of overlay. Files in overlay replace a built-in
+// catalog with the same type or add a new one.
+func LoadWithOverrides(overlay fs.FS) (Catalogs, error) {
+	catalogs, err := Builtin()
+	if err != nil {
+		return nil, err
+	}
+	if overlay == nil {
+		return catalogs, nil
+	}
+	extra, err := Load(overlay)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range extra {
+		catalogs[k] = v
+	}
+	return catalogs, nil
 }
 
 // Load parses and validates every *.yaml file at the root of fsys.
@@ -192,6 +237,23 @@ func (c *Catalog) complete() error {
 		}
 		if d.Namespace == "" || d.Name == "" || d.Container == "" {
 			return fmt.Errorf("detect targets need namespace, name and container")
+		}
+	}
+	if c.Rollout != nil {
+		w := c.Rollout.Workload
+		if w.Kind != "DaemonSet" && w.Kind != "Deployment" {
+			return fmt.Errorf("rollout workload kind %q must be DaemonSet or Deployment", w.Kind)
+		}
+		if w.Namespace == "" || w.Name == "" || w.Container == "" {
+			return fmt.Errorf("rollout workload needs namespace, name and container")
+		}
+		for _, a := range c.Rollout.Absent {
+			if a.Kind != "DaemonSet" && a.Kind != "Deployment" {
+				return fmt.Errorf("rollout absent kind %q must be DaemonSet or Deployment", a.Kind)
+			}
+			if a.Namespace == "" || a.Name == "" {
+				return fmt.Errorf("rollout absent targets need namespace and name")
+			}
 		}
 	}
 	if c.MaxMinorSkip == 0 {

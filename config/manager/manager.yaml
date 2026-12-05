@@ -38,6 +38,8 @@ spec:
             - "--clustercni-concurrency=${CNI_CONCURRENCY:=10}"
             - "--v=${CNI_LOG_LEVEL:=2}"
           env:
+            - name: XDG_CACHE_HOME
+              value: /tmp/.cache
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:
@@ -71,7 +73,7 @@ spec:
           resources:
             requests:
               cpu: 10m
-              memory: 64Mi
+              memory: 128Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

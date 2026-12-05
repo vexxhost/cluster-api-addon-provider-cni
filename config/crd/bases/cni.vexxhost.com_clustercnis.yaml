@@ -63,11 +63,44 @@ spec:
           spec:
             description: spec is the desired CNI.
             properties:
+              chartCredentials:
+                description: |-
+                  chartCredentials references a Secret in the same namespace containing
+                  credentials for a private chart repository (for example, an OCI Docker
+                  config JSON file).
+                properties:
+                  key:
+                    description: key is the key in the Secret holding the credentials.
+                    minLength: 1
+                    type: string
+                  secretName:
+                    description: secretName is the name of the Secret in the same
+                      namespace as the ClusterCNI.
+                    minLength: 1
+                    type: string
+                required:
+                - key
+                - secretName
+                type: object
               chartRepository:
                 description: |-
                   chartRepository replaces the Helm chart repository from the catalog,
                   for example with an OCI mirror. It is immutable.
                 type: string
+              chartTLSConfig:
+                description: chartTLSConfig configures TLS verification for the Helm
+                  chart repository.
+                properties:
+                  caSecretName:
+                    description: |-
+                      caSecretName is the name of a Secret in the same namespace containing a
+                      PEM-encoded CA certificate bundle at the key "ca.crt".
+                    type: string
+                  insecureSkipTLSVerify:
+                    description: insecureSkipTLSVerify skips verification of the chart
+                      repository's TLS certificate.
+                    type: boolean
+                type: object
               imageRepository:
                 description: imageRepository is a registry mirror for the CNI images.
                 type: string
@@ -91,10 +124,10 @@ spec:
                 type: object
                 x-kubernetes-preserve-unknown-fields: true
               type:
-                description: type is the CNI to install.
-                enum:
-                - cilium
-                - calico
+                description: |-
+                  type is the CNI to install, matching a loaded catalog entry (for example
+                  "cilium" or "calico").
+                minLength: 1
                 type: string
                 x-kubernetes-validations:
                 - message: type is immutable
@@ -112,8 +145,8 @@ spec:
             type: object
             x-kubernetes-validations:
             - message: chartRepository is immutable
-              rule: has(self.chartRepository) == has(oldSelf.chartRepository) && (!has(self.chartRepository)
-                || self.chartRepository == oldSelf.chartRepository)
+              rule: '(has(self.chartRepository) ? self.chartRepository : "") == (has(oldSelf.chartRepository)
+                ? oldSelf.chartRepository : "")'
           status:
             description: status is the observed state.
             properties:
@@ -188,6 +221,12 @@ spec:
                   by the controller.
                 format: int64
                 type: integer
+              observedNextKubernetesVersion:
+                description: |-
+                  observedNextKubernetesVersion is the value of the
+                  cni.vexxhost.com/next-kubernetes-version annotation last observed by the
+                  controller.
+                type: string
               observedVersion:
                 description: observedVersion is the CNI version running in the cluster.
                 type: string

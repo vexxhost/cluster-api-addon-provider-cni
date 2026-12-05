@@ -156,6 +156,14 @@ func TestFreshInstall(t *testing.T) {
 
 	hrp := getHRP(ctx, g, cluster)
 	markDeployed(ctx, t, cluster, hrp.Spec.Version)
+
+	// For operator-managed Calico, Helm deploying the operator is not enough:
+	// ClusterCNI waits until calico-system/calico-node rolls out at the step's version.
+	g.Consistently(func(g Gomega) {
+		g.Expect(readyReason(ctx, g, cni)).To(Equal(cniv1.InstallingReason))
+	}, "1s", "200ms").Should(Succeed())
+
+	ensureCalicoNodeReady(ctx, t, "calico-system", "docker.io/calico/node:"+hrp.Spec.Version)
 	g.Eventually(func(g Gomega) {
 		got := &cniv1.ClusterCNI{}
 		g.Expect(envClient.Get(ctx, client.ObjectKeyFromObject(cni), got)).To(Succeed())
@@ -255,6 +263,245 @@ func TestConflictingClusterResourceSet(t *testing.T) {
 	err = envClient.Get(ctx, client.ObjectKey{Namespace: namespace, Name: cluster.Name + "-cni"}, hrp)
 	g.Expect(client.IgnoreNotFound(err)).To(Succeed())
 	g.Expect(err).To(HaveOccurred(), "no HelmReleaseProxy while a ClusterResourceSet keeps applying the CNI")
+
+	// Deleting the conflicting ClusterResourceSet immediately unblocks the ClusterCNI.
+	g.Expect(envClient.Delete(ctx, &addonsv1.ClusterResourceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "cilium", Namespace: namespace},
+	})).To(Succeed())
+	g.Eventually(func(g Gomega) {
+		hrp := getHRP(ctx, g, cluster)
+		g.Expect(hrp.Spec.Version).To(Equal("1.15.19"))
+		g.Expect(readyReason(ctx, g, cni)).To(Equal(cniv1.InstallingReason))
+	}, eventually...).Should(Succeed())
+}
+
+func TestCalicoAdoptionWaitsForMigration(t *testing.T) {
+	requireEnvtest(t)
+	g := NewWithT(t)
+	ctx := context.Background()
+
+	// Manifest-based Calico v3.28.2 in kube-system (legacy minor supported by the catalog).
+	legacy := calicoDaemonSet("kube-system", "quay.io/calico/node:v3.28.2")
+	g.Expect(envClient.Create(ctx, legacy)).To(Succeed())
+	t.Cleanup(func() { _ = envClient.Delete(context.Background(), legacy) })
+
+	namespace := newNamespace(ctx, t)
+	cluster := newCluster(ctx, t, namespace, nil)
+	cni := newClusterCNI(ctx, t, cluster, cniv1.ClusterCNISpec{
+		Type:    "calico",
+		Version: "3.29",
+	})
+
+	// Adoption installs tigera-operator at the detected version first.
+	g.Eventually(func(g Gomega) {
+		hrp := getHRP(ctx, g, cluster)
+		g.Expect(hrp.Spec.Version).To(Equal("v3.28.2"))
+		g.Expect(hrp.Annotations).To(HaveKeyWithValue(adoptingAnnotation, "true"))
+		g.Expect(readyReason(ctx, g, cni)).To(Equal(cniv1.AdoptingReason))
+	}, "120s", "500ms").Should(Succeed())
+
+	// CAAPH initially reports PreparingToHelmInstall (and even if an adoption
+	// install fails transiently), the controller must keep hrp pinned to the
+	// detected version v3.28.2 until adoption completes.
+	g.Eventually(func(g Gomega) {
+		hrp := getHRP(ctx, g, cluster)
+		hrp.Status.ObservedGeneration = hrp.Generation
+		conditions.Set(hrp, metav1.Condition{
+			Type:   helmv1.HelmReleaseReadyCondition,
+			Status: metav1.ConditionFalse,
+			Reason: helmv1.PreparingToHelmInstallReason,
+		})
+		g.Expect(envClient.Status().Update(ctx, hrp)).To(Succeed())
+	}, eventually...).Should(Succeed())
+	g.Consistently(func(g Gomega) {
+		g.Expect(getHRP(ctx, g, cluster).Spec.Version).To(Equal("v3.28.2"))
+		g.Expect(readyReason(ctx, g, cni)).To(Equal(cniv1.AdoptingReason))
+	}, "1s", "200ms").Should(Succeed())
+
+	// Even after Helm deploys tigera-operator, ClusterCNI must NOT advance to
+	// v3.28.5 while kube-system/calico-node still exists.
+	markDeployed(ctx, t, cluster, "v3.28.2")
+	g.Consistently(func(g Gomega) {
+		g.Expect(getHRP(ctx, g, cluster).Spec.Version).To(Equal("v3.28.2"))
+		g.Expect(readyReason(ctx, g, cni)).To(Equal(cniv1.AdoptingReason))
+	}, "1s", "200ms").Should(Succeed())
+
+	// Once tigera-operator creates calico-system/calico-node and removes the
+	// legacy DaemonSet, adoption completes and the controller advances to v3.28.5.
+	ensureCalicoNodeReady(ctx, t, "calico-system", "docker.io/calico/node:v3.28.2")
+	g.Expect(envClient.Delete(ctx, legacy)).To(Succeed())
+
+	g.Eventually(func(g Gomega) {
+		hrp := getHRP(ctx, g, cluster)
+		g.Expect(hrp.Spec.Version).To(Equal("v3.28.5"))
+		g.Expect(hrp.Annotations).ToNot(HaveKey(adoptingAnnotation))
+		g.Expect(readyReason(ctx, g, cni)).To(Equal(cniv1.UpgradingReason))
+	}, "120s", "500ms").Should(Succeed())
+}
+
+func TestFailedHopRecoveryAndNodeVersionSkew(t *testing.T) {
+	requireEnvtest(t)
+	g := NewWithT(t)
+	ctx := context.Background()
+
+	// Simulate an HA control plane mid-upgrade (one 1.34 node, one 1.33 node)
+	// and a lagging 1.33 worker node.
+	cpOld := newNode(ctx, t, "cp-old", "v1.33.0", true)
+	cpNew := newNode(ctx, t, "cp-new", "v1.34.0", true)
+	workerOld := newNode(ctx, t, "worker-old", "v1.33.0", false)
+
+	namespace := newNamespace(ctx, t)
+	cluster := newCluster(ctx, t, namespace, nil)
+	// Provide the referenced credentials Secret before creating the ClusterCNI.
+	g.Expect(envClient.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "oci-creds", Namespace: namespace},
+		Data:       map[string][]byte{".dockerconfigjson": []byte(`{"auths":{}}`)},
+	})).To(Succeed())
+	cni := newClusterCNI(ctx, t, cluster, cniv1.ClusterCNISpec{
+		Type:    "cilium",
+		Version: "1.19.10",
+		ChartCredentials: &cniv1.ChartCredentials{
+			SecretName: "oci-creds",
+			Key:        ".dockerconfigjson",
+		},
+		ChartTLSConfig: &cniv1.ChartTLSConfig{
+			InsecureSkipTLSVerify: true,
+		},
+	})
+
+	// Announce v1.34.0: because cp-old is still on v1.33.0, the annotation must
+	// NOT be cleared even though cp-new and the envtest API server are newer.
+	g.Eventually(func(g Gomega) {
+		got := &cniv1.ClusterCNI{}
+		g.Expect(envClient.Get(ctx, client.ObjectKeyFromObject(cni), got)).To(Succeed())
+		got.Annotations = map[string]string{cniv1.NextKubernetesVersionAnnotation: "v1.34.0"}
+		g.Expect(envClient.Update(ctx, got)).To(Succeed())
+	}, eventually...).Should(Succeed())
+
+	// Credentials and TLSConfig are forwarded to the HelmReleaseProxy.
+	g.Eventually(func(g Gomega) {
+		hrp := getHRP(ctx, g, cluster)
+		g.Expect(hrp.Spec.Version).To(Equal("1.19.10"))
+		g.Expect(hrp.Spec.Credentials).ToNot(BeNil())
+		g.Expect(hrp.Spec.Credentials.Secret.Name).To(Equal("oci-creds"))
+		g.Expect(hrp.Spec.TLSConfig).ToNot(BeNil())
+		g.Expect(hrp.Spec.TLSConfig.InsecureSkipTLSVerify).To(BeTrue())
+	}, "120s", "500ms").Should(Succeed())
+
+	// The next-version annotation stays while cp-old is still at v1.33.0, and
+	// status.observedNextKubernetesVersion reflects that the controller saw it.
+	g.Eventually(func(g Gomega) {
+		got := &cniv1.ClusterCNI{}
+		g.Expect(envClient.Get(ctx, client.ObjectKeyFromObject(cni), got)).To(Succeed())
+		g.Expect(got.Annotations).To(HaveKeyWithValue(cniv1.NextKubernetesVersionAnnotation, "v1.34.0"))
+		g.Expect(got.Status.ObservedNextKubernetesVersion).To(Equal("v1.34.0"))
+	}, eventually...).Should(Succeed())
+
+	// Transient CAAPH PreparingToHelmInstall state must NOT trigger failed-hop recovery.
+	g.Eventually(func(g Gomega) {
+		hrp := getHRP(ctx, g, cluster)
+		hrp.Status.ObservedGeneration = hrp.Generation
+		conditions.Set(hrp, metav1.Condition{
+			Type:   helmv1.HelmReleaseReadyCondition,
+			Status: metav1.ConditionFalse,
+			Reason: helmv1.PreparingToHelmInstallReason,
+		})
+		g.Expect(envClient.Status().Update(ctx, hrp)).To(Succeed())
+	}, eventually...).Should(Succeed())
+	g.Eventually(func(g Gomega) {
+		got := &cniv1.ClusterCNI{}
+		g.Expect(envClient.Get(ctx, client.ObjectKeyFromObject(cni), got)).To(Succeed())
+		got.Spec.Version = "1.19.11"
+		g.Expect(envClient.Update(ctx, got)).To(Succeed())
+	}, eventually...).Should(Succeed())
+	g.Consistently(func(g Gomega) {
+		g.Expect(getHRP(ctx, g, cluster).Spec.Version).To(Equal("1.19.10"))
+	}, "1s", "200ms").Should(Succeed())
+
+	// Once CAAPH reports an actual Helm install/upgrade failure, the controller
+	// recovers by switching to the updated spec.version 1.19.11.
+	g.Eventually(func(g Gomega) {
+		hrp := getHRP(ctx, g, cluster)
+		hrp.Status.ObservedGeneration = hrp.Generation
+		hrp.Status.Status = "failed"
+		conditions.Set(hrp, metav1.Condition{
+			Type:    helmv1.HelmReleaseReadyCondition,
+			Status:  metav1.ConditionFalse,
+			Reason:  helmv1.HelmInstallOrUpgradeFailedReason,
+			Message: "chart download failed",
+		})
+		g.Expect(envClient.Status().Update(ctx, hrp)).To(Succeed())
+	}, eventually...).Should(Succeed())
+
+	g.Eventually(func(g Gomega) {
+		g.Expect(getHRP(ctx, g, cluster).Spec.Version).To(Equal("1.19.11"))
+	}, "120s", "500ms").Should(Succeed())
+
+	// Upgrading cp-old to v1.34.0 clears the control plane annotation even while
+	// worker-old remains on v1.33.0.
+	updateNodeVersion(ctx, t, cpOld, "v1.34.0")
+	// Trigger a reconcile by touching the ClusterCNI.
+	g.Eventually(func(g Gomega) {
+		got := &cniv1.ClusterCNI{}
+		g.Expect(envClient.Get(ctx, client.ObjectKeyFromObject(cni), got)).To(Succeed())
+		if got.Labels == nil {
+			got.Labels = map[string]string{}
+		}
+		got.Labels["reconcile"] = "1"
+		g.Expect(envClient.Update(ctx, got)).To(Succeed())
+	}, eventually...).Should(Succeed())
+
+	g.Eventually(func(g Gomega) {
+		got := &cniv1.ClusterCNI{}
+		g.Expect(envClient.Get(ctx, client.ObjectKeyFromObject(cni), got)).To(Succeed())
+		g.Expect(got.Annotations).ToNot(HaveKey(cniv1.NextKubernetesVersionAnnotation))
+	}, eventually...).Should(Succeed())
+	_ = cpNew
+	_ = workerOld
+}
+
+func TestRenderInputValidatesKubeProxyReplacementEndpoint(t *testing.T) {
+	g := NewWithT(t)
+	cluster := &clusterv1.Cluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "default"},
+	}
+	cni := &cniv1.ClusterCNI{
+		Spec: cniv1.ClusterCNISpec{
+			Type:                 "cilium",
+			KubeProxyReplacement: ptr.To(true),
+		},
+	}
+	_, err := renderInput(cluster, cni, false)
+	g.Expect(err).To(MatchError(ContainSubstring("controlPlaneEndpoint")))
+}
+
+func TestHelmReleaseProxyFailed(t *testing.T) {
+	tests := map[string]struct {
+		status string
+		reason string
+		want   bool
+	}{
+		"preparing":     {reason: helmv1.PreparingToHelmInstallReason, want: false},
+		"pending":       {reason: helmv1.HelmReleasePendingReason, want: false},
+		"install fail":  {reason: helmv1.HelmInstallOrUpgradeFailedReason, want: true},
+		"status failed": {status: "failed", want: true},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			hrp := &helmv1.HelmReleaseProxy{
+				ObjectMeta: metav1.ObjectMeta{Generation: 2},
+				Status:     helmv1.HelmReleaseProxyStatus{ObservedGeneration: 2, Status: tt.status},
+			}
+			if tt.reason != "" {
+				conditions.Set(hrp, metav1.Condition{
+					Type:   helmv1.HelmReleaseReadyCondition,
+					Status: metav1.ConditionFalse,
+					Reason: tt.reason,
+				})
+			}
+			NewWithT(t).Expect(helmReleaseProxyFailed(hrp)).To(Equal(tt.want))
+		})
+	}
 }
 
 func TestImageVersion(t *testing.T) {
@@ -292,6 +539,65 @@ func ciliumDaemonSet(image string) *appsv1.DaemonSet {
 			},
 		},
 	}
+}
+
+func calicoDaemonSet(namespace, image string) *appsv1.DaemonSet {
+	labels := map[string]string{"k8s-app": "calico-node"}
+	return &appsv1.DaemonSet{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DaemonSet"},
+		ObjectMeta: metav1.ObjectMeta{Name: "calico-node", Namespace: namespace},
+		Spec: appsv1.DaemonSetSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: labels},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: labels},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "calico-node", Image: image}}},
+			},
+		},
+	}
+}
+
+func ensureCalicoNodeReady(ctx context.Context, t *testing.T, namespace, image string) {
+	t.Helper()
+	g := NewWithT(t)
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
+	_ = envClient.Create(ctx, ns)
+	ds := calicoDaemonSet(namespace, image)
+	if err := envClient.Create(ctx, ds); err != nil {
+		g.Expect(envClient.Get(ctx, client.ObjectKeyFromObject(ds), ds)).To(Succeed())
+		ds.Spec.Template.Spec.Containers[0].Image = image
+		g.Expect(envClient.Update(ctx, ds)).To(Succeed())
+	}
+	t.Cleanup(func() { _ = envClient.Delete(context.Background(), ds) })
+	g.Expect(envClient.Get(ctx, client.ObjectKeyFromObject(ds), ds)).To(Succeed())
+	ds.Status.ObservedGeneration = ds.Generation
+	ds.Status.DesiredNumberScheduled = 1
+	ds.Status.UpdatedNumberScheduled = 1
+	ds.Status.NumberAvailable = 1
+	ds.Status.NumberReady = 1
+	ds.Status.NumberUnavailable = 0
+	g.Expect(envClient.Status().Update(ctx, ds)).To(Succeed())
+}
+
+func newNode(ctx context.Context, t *testing.T, name, kubeletVersion string, controlPlane bool) *corev1.Node {
+	t.Helper()
+	g := NewWithT(t)
+	labels := map[string]string{}
+	if controlPlane {
+		labels["node-role.kubernetes.io/control-plane"] = ""
+	}
+	n := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}}
+	g.Expect(envClient.Create(ctx, n)).To(Succeed())
+	t.Cleanup(func() { _ = envClient.Delete(context.Background(), n) })
+	updateNodeVersion(ctx, t, n, kubeletVersion)
+	return n
+}
+
+func updateNodeVersion(ctx context.Context, t *testing.T, n *corev1.Node, kubeletVersion string) {
+	t.Helper()
+	g := NewWithT(t)
+	g.Expect(envClient.Get(ctx, client.ObjectKeyFromObject(n), n)).To(Succeed())
+	n.Status.NodeInfo.KubeletVersion = kubeletVersion
+	g.Expect(envClient.Status().Update(ctx, n)).To(Succeed())
 }
 
 func configMapManifest() string {
