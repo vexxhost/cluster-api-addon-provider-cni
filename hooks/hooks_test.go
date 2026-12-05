@@ -125,6 +125,23 @@ func TestBeforeClusterUpgrade(t *testing.T) {
 			from: "v1.31.0", steps: []string{"v1.32.0"},
 			wantStatus: runtimehooksv1.ResponseStatusSuccess, wantRetry: true,
 		},
+		{
+			name: "terminal controller error fails fast instead of retrying forever",
+			cni: func() *cniv1.ClusterCNI {
+				c := clusterCNI("", "", "", false)
+				c.Status.Conditions[0].Reason = cniv1.ConflictingClusterResourceSetReason
+				c.Status.Conditions[0].Message = "ClusterResourceSet cilium uses Reconcile"
+				return c
+			}(),
+			from: "v1.31.0", steps: []string{"v1.32.0"},
+			wantStatus: runtimehooksv1.ResponseStatusFailure,
+		},
+		{
+			name: "incompatible pinned version fails immediately even while rolling out",
+			cni:  clusterCNI("1.17.18", "1.17.17", "1.17.18", false),
+			from: "v1.31.0", steps: []string{"v1.32.0", "v1.33.0"},
+			wantStatus: runtimehooksv1.ResponseStatusFailure,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -169,13 +186,129 @@ func TestBeforeControlPlaneUpgrade(t *testing.T) {
 	h.BeforeControlPlaneUpgrade(ctx, req, resp)
 	g.Expect(resp.RetryAfterSeconds).ToNot(BeZero())
 
-	// Once the controller moved Cilium to 1.19, the step proceeds.
+	// Once the controller observed the annotation and moved Cilium to 1.19, the step proceeds.
 	cni.Status.ObservedVersion, cni.Status.TargetVersion = "1.19.11", "1.19.11"
+	cni.Status.ObservedNextKubernetesVersion = "v1.34.0"
 	g.Expect(h.Client.Update(ctx, cni)).To(Succeed())
 	resp = &runtimehooksv1.BeforeControlPlaneUpgradeResponse{}
 	h.BeforeControlPlaneUpgrade(ctx, req, resp)
 	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
 	g.Expect(resp.RetryAfterSeconds).To(BeZero(), resp.Message)
+}
+
+func TestBeforeControlPlaneUpgradeEdgeCases(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+
+	// Annotation set, but controller has not reconciled it yet (ObservedNextKubernetesVersion
+	// is still empty): the hook holds the control plane so it cannot race a CNI rollout.
+	cni := clusterCNI("", "1.18.17", "1.18.17", true)
+	cni.Annotations = map[string]string{cniv1.NextKubernetesVersionAnnotation: "v1.33.0"}
+	h := handlers(t, cni)
+	req := &runtimehooksv1.BeforeControlPlaneUpgradeRequest{
+		Cluster: cluster, FromKubernetesVersion: "v1.32.0", ToKubernetesVersion: "v1.33.0",
+	}
+	resp := &runtimehooksv1.BeforeControlPlaneUpgradeResponse{}
+	h.BeforeControlPlaneUpgrade(ctx, req, resp)
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(resp.RetryAfterSeconds).ToNot(BeZero(), "must wait until controller observes the annotation")
+
+	// Once the controller observes the annotation and keeps 1.18.17 Ready (for
+	// example because a lagging worker holds the CNI back), the hook succeeds
+	// without deadlocking.
+	cni.Status.ObservedNextKubernetesVersion = "v1.33.0"
+	g.Expect(h.Client.Update(ctx, cni)).To(Succeed())
+	resp = &runtimehooksv1.BeforeControlPlaneUpgradeResponse{}
+	h.BeforeControlPlaneUpgrade(ctx, req, resp)
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(resp.RetryAfterSeconds).To(BeZero(), resp.Message)
+
+	// Upgrading back into support (observed 1.19.11 supports v1.32.0 even though
+	// it does not list v1.31.0) is allowed, matching BeforeClusterUpgrade.
+	backInSupport := clusterCNI("", "1.19.11", "1.19.11", true)
+	backInSupport.Annotations = map[string]string{cniv1.NextKubernetesVersionAnnotation: "v1.32.0"}
+	backInSupport.Status.ObservedNextKubernetesVersion = "v1.32.0"
+	resp = &runtimehooksv1.BeforeControlPlaneUpgradeResponse{}
+	handlers(t, backInSupport).BeforeControlPlaneUpgrade(ctx, &runtimehooksv1.BeforeControlPlaneUpgradeRequest{
+		Cluster: cluster, FromKubernetesVersion: "v1.31.0", ToKubernetesVersion: "v1.32.0",
+	}, resp)
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess), resp.Message)
+	g.Expect(resp.RetryAfterSeconds).To(BeZero(), resp.Message)
+
+	// Build-metadata or prerelease-to-GA updates on the same release succeed
+	// without setting the annotation (preventing hook/controller ping-pong).
+	distro := clusterCNI("", "1.19.11", "1.19.11", true)
+	hDistro := handlers(t, distro)
+	resp = &runtimehooksv1.BeforeControlPlaneUpgradeResponse{}
+	hDistro.BeforeControlPlaneUpgrade(ctx, &runtimehooksv1.BeforeControlPlaneUpgradeRequest{
+		Cluster: cluster, FromKubernetesVersion: "v1.34.0+rke2r1", ToKubernetesVersion: "v1.34.0+rke2r2",
+	}, resp)
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess), resp.Message)
+	g.Expect(resp.RetryAfterSeconds).To(BeZero(), resp.Message)
+	gotDistro := &cniv1.ClusterCNI{}
+	g.Expect(hDistro.Client.Get(ctx, client.ObjectKeyFromObject(&cluster), gotDistro)).To(Succeed())
+	g.Expect(gotDistro.Annotations).ToNot(HaveKey(cniv1.NextKubernetesVersionAnnotation))
+
+	// If the controller already observed and cleared the annotation (for example
+	// because the CP already reached the target release), the hook succeeds
+	// without re-adding the annotation.
+	satisfied := clusterCNI("", "1.19.11", "1.19.11", true)
+	satisfied.Status.ObservedNextKubernetesVersion = "v1.34.0"
+	hSatisfied := handlers(t, satisfied)
+	resp = &runtimehooksv1.BeforeControlPlaneUpgradeResponse{}
+	hSatisfied.BeforeControlPlaneUpgrade(ctx, &runtimehooksv1.BeforeControlPlaneUpgradeRequest{
+		Cluster: cluster, FromKubernetesVersion: "v1.33.0", ToKubernetesVersion: "v1.34.0",
+	}, resp)
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess), resp.Message)
+	g.Expect(resp.RetryAfterSeconds).To(BeZero(), resp.Message)
+	gotSatisfied := &cniv1.ClusterCNI{}
+	g.Expect(hSatisfied.Client.Get(ctx, client.ObjectKeyFromObject(&cluster), gotSatisfied)).To(Succeed())
+	g.Expect(gotSatisfied.Annotations).ToNot(HaveKey(cniv1.NextKubernetesVersionAnnotation))
+
+	// If an earlier upgrade to v1.34.0 was aborted (annotation removed while
+	// observed 1.18.17 still does not support v1.34.0), a stale
+	// ObservedNextKubernetesVersion does not stop the hook from re-announcing.
+	aborted := clusterCNI("", "1.18.17", "1.18.17", true)
+	aborted.Status.ObservedNextKubernetesVersion = "v1.34.0"
+	hAborted := handlers(t, aborted)
+	resp = &runtimehooksv1.BeforeControlPlaneUpgradeResponse{}
+	hAborted.BeforeControlPlaneUpgrade(ctx, &runtimehooksv1.BeforeControlPlaneUpgradeRequest{
+		Cluster: cluster, FromKubernetesVersion: "v1.33.0", ToKubernetesVersion: "v1.34.0",
+	}, resp)
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(resp.RetryAfterSeconds).ToNot(BeZero())
+	gotAborted := &cniv1.ClusterCNI{}
+	g.Expect(hAborted.Client.Get(ctx, client.ObjectKeyFromObject(&cluster), gotAborted)).To(Succeed())
+	g.Expect(gotAborted.Annotations).To(HaveKeyWithValue(cniv1.NextKubernetesVersionAnnotation, "v1.34.0"))
+
+	// When Ready=True but UpgradeCompatible=False (for example, a lagging
+	// worker blocks staging), the retry message includes the compatibility detail.
+	skewed := clusterCNI("", "1.18.17", "1.18.17", true)
+	skewed.Annotations = map[string]string{cniv1.NextKubernetesVersionAnnotation: "v1.34.0"}
+	skewed.Status.ObservedNextKubernetesVersion = "v1.34.0"
+	skewed.Status.Conditions = append(skewed.Status.Conditions, metav1.Condition{
+		Type:    cniv1.UpgradeCompatibleCondition,
+		Status:  metav1.ConditionFalse,
+		Reason:  cniv1.IncompatibleReason,
+		Message: "cilium 1.18.17 does not support Kubernetes v1.34.0",
+	})
+	resp = &runtimehooksv1.BeforeControlPlaneUpgradeResponse{}
+	handlers(t, skewed).BeforeControlPlaneUpgrade(ctx, &runtimehooksv1.BeforeControlPlaneUpgradeRequest{
+		Cluster: cluster, FromKubernetesVersion: "v1.33.0", ToKubernetesVersion: "v1.34.0",
+	}, resp)
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusSuccess))
+	g.Expect(resp.RetryAfterSeconds).ToNot(BeZero())
+	g.Expect(resp.Message).To(ContainSubstring("does not support Kubernetes v1.34.0"))
+
+	// A pinned version that cannot support the step fails immediately rather
+	// than retrying forever.
+	pinned := clusterCNI("1.18", "1.18.17", "1.18.17", true)
+	hPinned := handlers(t, pinned)
+	resp = &runtimehooksv1.BeforeControlPlaneUpgradeResponse{}
+	hPinned.BeforeControlPlaneUpgrade(ctx, &runtimehooksv1.BeforeControlPlaneUpgradeRequest{
+		Cluster: cluster, FromKubernetesVersion: "v1.33.0", ToKubernetesVersion: "v1.34.0",
+	}, resp)
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusFailure))
 }
 
 func TestBeforeWorkersUpgrade(t *testing.T) {
@@ -186,6 +319,14 @@ func TestBeforeWorkersUpgrade(t *testing.T) {
 	resp := &runtimehooksv1.BeforeWorkersUpgradeResponse{}
 	handlers(t, clusterCNI("", "1.18.17", "1.19.11", false)).BeforeWorkersUpgrade(ctx, req, resp)
 	g.Expect(resp.RetryAfterSeconds).ToNot(BeZero(), "workers wait for the CNI rollout")
+
+	// Terminal failures fail fast in BeforeWorkersUpgrade too.
+	blocked := clusterCNI("", "1.18.17", "1.19.11", false)
+	blocked.Status.Conditions[0].Reason = cniv1.NoUpgradePathReason
+	blocked.Status.Conditions[0].Message = "no path"
+	resp = &runtimehooksv1.BeforeWorkersUpgradeResponse{}
+	handlers(t, blocked).BeforeWorkersUpgrade(ctx, req, resp)
+	g.Expect(resp.Status).To(Equal(runtimehooksv1.ResponseStatusFailure))
 
 	resp = &runtimehooksv1.BeforeWorkersUpgradeResponse{}
 	handlers(t, clusterCNI("", "1.19.11", "1.19.11", true)).BeforeWorkersUpgrade(ctx, req, resp)

@@ -19,6 +19,7 @@ package catalog
 import (
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	. "github.com/onsi/gomega"
 )
@@ -55,6 +56,8 @@ func TestParseRejectsInvalidCatalogs(t *testing.T) {
 		"bad kubernetes range":     {data: strings.Replace(valid, `">= 1.29.0-0, < 1.33.0-0"`, `"not a range"`, 1), wantErr: "kubernetes"},
 		"bad template":             {data: strings.Replace(valid, `valuesTemplate: "{}"`, `valuesTemplate: "{{ .Broken"`, 1), wantErr: "values template"},
 		"bad detect kind":          {data: strings.Replace(valid, "kind: DaemonSet", "kind: Pod", 1), wantErr: "DaemonSet or Deployment"},
+		"bad rollout kind":         {data: valid + "\nrollout: {workload: {kind: Pod, namespace: kube-system, name: test, container: agent}}", wantErr: "DaemonSet or Deployment"},
+		"bad rollout absent kind":  {data: valid + "\nrollout: {workload: {kind: DaemonSet, namespace: kube-system, name: test, container: agent}, absent: [{kind: Pod, namespace: kube-system, name: old}]}", wantErr: "DaemonSet or Deployment"},
 		"missing chart":            {data: strings.Replace(valid, "name: test}", "name: \"\"}", 1), wantErr: "chart"},
 	}
 	for name, tt := range tests {
@@ -64,4 +67,16 @@ func TestParseRejectsInvalidCatalogs(t *testing.T) {
 			g.Expect(err).To(MatchError(ContainSubstring(tt.wantErr)))
 		})
 	}
+}
+
+func TestLoadWithOverrides(t *testing.T) {
+	g := NewWithT(t)
+	override := strings.Replace(strings.TrimSpace(testCatalog), "type: test", "type: cilium", 1)
+	overlay := fstest.MapFS{
+		"cilium.yaml": &fstest.MapFile{Data: []byte(override)},
+	}
+	catalogs, err := LoadWithOverrides(overlay)
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(catalogs).To(HaveKey("calico"))
+	g.Expect(catalogs["cilium"].Chart.RepoURL).To(Equal("https://charts.example.com"))
 }

@@ -45,6 +45,8 @@ spec:
   podCIDRs: []            # defaults to the Cluster's pod CIDRs
   imageRepository: ""     # registry mirror
   chartRepository: ""     # chart repository mirror, immutable
+  chartCredentials: {}    # Secret reference for private chart repositories
+  chartTLSConfig: {}      # custom CA Secret or insecureSkipTLSVerify
   providerConfig: {}      # Helm values merged over the rendered ones
 status:
   observedVersion: 1.16.19
