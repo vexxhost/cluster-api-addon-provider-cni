@@ -35,6 +35,7 @@ spec:
             # every variable below has a non-empty default.
             - "--diagnostics-address=${CNI_DIAGNOSTICS_ADDRESS:=:8443}"
             - "--insecure-diagnostics=${CNI_INSECURE_DIAGNOSTICS:=false}"
+            - "--tls-min-version=${CNI_TLS_MIN_VERSION:=VersionTLS12}"
             - "--clustercni-concurrency=${CNI_CONCURRENCY:=10}"
             - "--v=${CNI_LOG_LEVEL:=2}"
           env:

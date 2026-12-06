@@ -60,6 +60,7 @@ Upgrade the provider with `clusterctl upgrade apply --addon capi-cni-system/cni:
 | `CNI_CONCURRENCY` | `10` | ClusterCNIs reconciled in parallel. |
 | `CNI_DIAGNOSTICS_ADDRESS` | `:8443` | Metrics and diagnostics address. |
 | `CNI_INSECURE_DIAGNOSTICS` | `false` | Serve diagnostics over plain HTTP. |
+| `CNI_TLS_MIN_VERSION` | `VersionTLS12` | Minimum TLS version for the lifecycle hook and diagnostics servers (e.g. `VersionTLS13`). Additional `--tls-cipher-suites` and `--tls-curve-preferences` manager flags also apply to both servers. |
 
 ## Using it
 

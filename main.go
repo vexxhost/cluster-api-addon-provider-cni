@@ -20,6 +20,7 @@ limitations under the License.
 package main
 
 import (
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"os"
@@ -189,7 +190,7 @@ func main() {
 	restConfig.UserAgent = remote.DefaultClusterAPIUserAgent(controllers.ControllerName)
 	restConfig.WarningHandler = apiwarnings.DefaultHandler(klog.Background().WithName("API Server Warning"))
 
-	_, metricsOptions, err := flags.GetManagerOptions(managerOptions)
+	tlsOptions, metricsOptions, err := flags.GetManagerOptions(managerOptions)
 	if err != nil {
 		setupLog.Error(err, "Unable to start manager: invalid flags")
 		os.Exit(1)
@@ -268,18 +269,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	runtimeCatalog := runtimecatalog.New()
-	if err := runtimehooksv1.AddToCatalog(runtimeCatalog); err != nil {
-		setupLog.Error(err, "Unable to build the runtime hook catalog")
-		os.Exit(1)
-	}
-	hookServer, err := server.New(server.Options{Catalog: runtimeCatalog, Port: webhookPort, CertDir: webhookCertDir})
+	hookServer, err := newHookServer(catalogs, mgr.GetClient(), webhookPort, webhookCertDir, tlsOptions)
 	if err != nil {
 		setupLog.Error(err, "Unable to create the lifecycle hook server")
-		os.Exit(1)
-	}
-	if err := (&hooks.Handlers{Client: mgr.GetClient(), Catalogs: catalogs}).Register(hookServer); err != nil {
-		setupLog.Error(err, "Unable to register lifecycle hooks")
 		os.Exit(1)
 	}
 	if err := mgr.Add(hookServer); err != nil {
@@ -296,6 +288,26 @@ func main() {
 		setupLog.Error(err, "Problem running manager")
 		os.Exit(1)
 	}
+}
+
+func newHookServer(catalogs catalog.Catalogs, c client.Client, port int, certDir string, tlsOpts []func(*tls.Config)) (*server.Server, error) {
+	runtimeCatalog := runtimecatalog.New()
+	if err := runtimehooksv1.AddToCatalog(runtimeCatalog); err != nil {
+		return nil, fmt.Errorf("building the runtime hook catalog: %w", err)
+	}
+	hookServer, err := server.New(server.Options{
+		Catalog: runtimeCatalog,
+		Port:    port,
+		CertDir: certDir,
+		TLSOpts: tlsOpts,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := (&hooks.Handlers{Client: c, Catalogs: catalogs}).Register(hookServer); err != nil {
+		return nil, fmt.Errorf("registering lifecycle hooks: %w", err)
+	}
+	return hookServer, nil
 }
 
 // managerCacheOptions caches only Cluster API kubeconfig Secrets and drops the
