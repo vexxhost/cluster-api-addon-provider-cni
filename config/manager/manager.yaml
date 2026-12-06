@@ -35,9 +35,12 @@ spec:
             # every variable below has a non-empty default.
             - "--diagnostics-address=${CNI_DIAGNOSTICS_ADDRESS:=:8443}"
             - "--insecure-diagnostics=${CNI_INSECURE_DIAGNOSTICS:=false}"
+            - "--tls-min-version=${CNI_TLS_MIN_VERSION:=VersionTLS12}"
             - "--clustercni-concurrency=${CNI_CONCURRENCY:=10}"
             - "--v=${CNI_LOG_LEVEL:=2}"
           env:
+            - name: XDG_CACHE_HOME
+              value: /tmp/.cache
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:
@@ -71,7 +74,7 @@ spec:
           resources:
             requests:
               cpu: 10m
-              memory: 64Mi
+              memory: 128Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

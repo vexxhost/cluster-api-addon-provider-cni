@@ -24,6 +24,7 @@ import (
 
 	"github.com/Masterminds/semver/v3"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -62,16 +63,32 @@ func helmReleaseProxyReady(hrp *helmv1.HelmReleaseProxy) bool {
 		conditions.IsTrue(hrp, clusterv1.ReadyCondition)
 }
 
-// releaseMessage returns the HelmReleaseProxy's failure message, if any.
-func releaseMessage(hrp *helmv1.HelmReleaseProxy) string {
-	if hrp == nil {
-		return ""
+// helmReleaseProxyFailed reports whether CAAPH observed the current spec and
+// reported a failed Helm install or upgrade (excluding transient states such
+// as PreparingToHelmInstall and HelmReleasePending).
+func helmReleaseProxyFailed(hrp *helmv1.HelmReleaseProxy) bool {
+	if hrp == nil || hrp.Status.ObservedGeneration != hrp.Generation {
+		return false
+	}
+	if hrp.Status.Status == "failed" {
+		return true
 	}
 	c := conditions.Get(hrp, helmv1.HelmReleaseReadyCondition)
-	if c == nil || c.Status != "False" || c.Message == "" || hrp.Status.ObservedGeneration != hrp.Generation {
+	return c != nil && c.Status == metav1.ConditionFalse && c.Reason == helmv1.HelmInstallOrUpgradeFailedReason
+}
+
+// releaseMessage returns the HelmReleaseProxy's failure message, if any.
+func releaseMessage(hrp *helmv1.HelmReleaseProxy) string {
+	if hrp == nil || hrp.Status.ObservedGeneration != hrp.Generation {
 		return ""
 	}
-	return ": " + c.Message
+	for _, condType := range []string{helmv1.HelmReleaseReadyCondition, helmv1.ClusterAvailableCondition} {
+		c := conditions.Get(hrp, condType)
+		if c != nil && c.Status == metav1.ConditionFalse && c.Message != "" {
+			return ": " + c.Message
+		}
+	}
+	return ""
 }
 
 // applyHelmReleaseProxy creates or updates the HelmReleaseProxy of the CNI
@@ -149,6 +166,31 @@ func (r *ClusterCNIReconciler) ensureHelmReleaseProxy(ctx context.Context, clust
 		if hrp.Spec.Options.Upgrade.MaxHistory == 0 {
 			hrp.Spec.Options.Upgrade.MaxHistory = 10
 		}
+		if cni.Spec.ChartCredentials != nil {
+			hrp.Spec.Credentials = &helmv1.Credentials{
+				Secret: corev1.SecretReference{
+					Name:      cni.Spec.ChartCredentials.SecretName,
+					Namespace: cni.Namespace,
+				},
+				Key: cni.Spec.ChartCredentials.Key,
+			}
+		} else {
+			hrp.Spec.Credentials = nil
+		}
+		if cni.Spec.ChartTLSConfig != nil {
+			tlsCfg := &helmv1.TLSConfig{
+				InsecureSkipTLSVerify: cni.Spec.ChartTLSConfig.InsecureSkipTLSVerify,
+			}
+			if cni.Spec.ChartTLSConfig.CASecretName != "" {
+				tlsCfg.CASecretRef = &corev1.SecretReference{
+					Name:      cni.Spec.ChartTLSConfig.CASecretName,
+					Namespace: cni.Namespace,
+				}
+			}
+			hrp.Spec.TLSConfig = tlsCfg
+		} else {
+			hrp.Spec.TLSConfig = nil
+		}
 		return nil
 	})
 	return hrp, err
@@ -165,10 +207,14 @@ func renderInput(cluster *clusterv1.Cluster, cni *cniv1.ClusterCNI, adopting boo
 		Cluster:              obj,
 		Adopting:             adopting,
 		KubeProxyReplacement: ptrDeref(cni.Spec.KubeProxyReplacement),
+		ExplicitPodCIDRs:     len(cni.Spec.PodCIDRs) > 0,
 		ServiceCIDRs:         cluster.Spec.ClusterNetwork.Services.CIDRBlocks,
 		ImageRepository:      cni.Spec.ImageRepository,
 		APIServerHost:        cluster.Spec.ControlPlaneEndpoint.Host,
 		APIServerPort:        cluster.Spec.ControlPlaneEndpoint.Port,
+	}
+	if in.KubeProxyReplacement && (in.APIServerHost == "" || in.APIServerPort == 0) {
+		return catalog.RenderInput{}, fmt.Errorf("kubeProxyReplacement requires Cluster.spec.controlPlaneEndpoint to be set")
 	}
 	pods := cni.Spec.PodCIDRs
 	if len(pods) == 0 {

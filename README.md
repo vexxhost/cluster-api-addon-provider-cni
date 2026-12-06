@@ -19,8 +19,8 @@ flowchart LR
   hooks -- reads status, announces next version --> cni
 ```
 
-- **The catalog** is compiled into the controller. For every CNI minor version it lists the latest patch, the Kubernetes versions upstream tests it against, and the versions it can be upgraded from, plus any chart that must provide CRDs first. A daily job keeps the patches current.
-- **The controller** reads the Cluster's Kubernetes version, resolves the target CNI version, and writes one `HelmReleaseProxy` per cluster for the next step on the way there. When CAAPH reports the release deployed, it takes the next step.
+- **The catalog** is compiled into the controller and can be overridden or extended with `--catalog-dir`. For every CNI minor version it lists the latest patch, the Kubernetes versions upstream tests it against, and the versions it can be upgraded from, plus any chart that must provide CRDs first. A daily job keeps the patches current.
+- **The controller** reads the Kubernetes versions running across the cluster's nodes and API server, resolves the target CNI version, and writes one `HelmReleaseProxy` per cluster for the next step on the way there. When CAAPH reports the release deployed and any operator-managed dataplane rollout finishes, it takes the next step.
 - **The hooks** (optional) hold each control plane step of a Kubernetes upgrade until the CNI supports the new version, and hold the workers while the CNI rolls out.
 
 The controller only reads the core Cluster API contract (the Cluster, its control plane's `spec.version` and the `<cluster>-kubeconfig` Secret), so nothing in it is specific to a provider.
@@ -60,6 +60,7 @@ Upgrade the provider with `clusterctl upgrade apply --addon capi-cni-system/cni:
 | `CNI_CONCURRENCY` | `10` | ClusterCNIs reconciled in parallel. |
 | `CNI_DIAGNOSTICS_ADDRESS` | `:8443` | Metrics and diagnostics address. |
 | `CNI_INSECURE_DIAGNOSTICS` | `false` | Serve diagnostics over plain HTTP. |
+| `CNI_TLS_MIN_VERSION` | `VersionTLS12` | Minimum TLS version for the lifecycle hook and diagnostics servers (e.g. `VersionTLS13`). Additional `--tls-cipher-suites` and `--tls-curve-preferences` manager flags also apply to both servers. |
 
 ## Using it
 
@@ -80,9 +81,11 @@ spec:
 | `type` | `cilium` or `calico`. Immutable. |
 | `version` | Empty follows the newest version that supports the cluster's Kubernetes version. `1.17` follows the latest patch of that minor. `1.17.5` pins that patch. Downgrades are refused. |
 | `kubeProxyReplacement` | Makes the CNI replace kube-proxy (Cilium kube-proxy replacement, Calico eBPF dataplane), using the Cluster's control plane endpoint. |
-| `podCIDRs` | Pod networks. Defaults to the Cluster's `spec.clusterNetwork.pods.cidrBlocks`. |
+| `podCIDRs` | Pod networks. Defaults to the Cluster's `spec.clusterNetwork.pods.cidrBlocks`. For Calico, IP pools are left to the operator unless `podCIDRs` is explicitly set. |
 | `imageRepository` | A registry mirror for the CNI images, keeping the upstream image names. |
 | `chartRepository` | A mirror of the Helm chart repository, such as an OCI registry. Immutable. |
+| `chartCredentials` | Reference to a Secret in the same namespace with credentials for a private chart repository (such as OCI Docker config JSON). |
+| `chartTLSConfig` | TLS settings (`caSecretName` with a `ca.crt` key, or `insecureSkipTLSVerify`) for the chart repository. |
 | `providerConfig` | Helm values merged over the values the controller renders, for anything the fields above don't cover. A `null` removes a rendered value. |
 
 The status reports the running and target versions and two conditions:
@@ -126,7 +129,7 @@ Deleting a `ClusterCNI` stops the controller from managing the CNI and leaves it
 | CNI | Minor versions | Chart |
 |---|---|---|
 | Cilium | 1.15 to 1.20 | [cilium](https://helm.cilium.io) |
-| Calico | 3.29 to 3.33 | [tigera-operator](https://docs.tigera.io/calico/charts) |
+| Calico | 3.26 to 3.33 | [tigera-operator](https://docs.tigera.io/calico/charts) |
 
 The Kubernetes versions of every minor are in [catalog/](catalog), each with a link to the upstream page they come from.
 

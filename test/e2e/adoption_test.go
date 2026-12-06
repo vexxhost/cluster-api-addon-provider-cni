@@ -204,16 +204,14 @@ var _ = Describe("Adopting a magnum-cluster-api shaped Calico [Adoption-Calico]"
 		s.createCNI(cniv1.ClusterCNISpec{Type: "calico", Version: running.String()})
 		s.expectCNI("calico", running)
 
-		By("Waiting for the operator to move Calico from kube-system to calico-system")
+		By("Verifying the controller waited for the operator to migrate Calico from kube-system to calico-system")
 		workload := s.workload()
-		Eventually(func(g Gomega) {
-			ds := &appsv1.DaemonSet{}
-			g.Expect(workload.Get(ctx, client.ObjectKey{Namespace: "calico-system", Name: "calico-node"}, ds)).To(Succeed())
-			g.Expect(ds.Status.DesiredNumberScheduled).To(BeNumerically(">", 0))
-			g.Expect(ds.Status.NumberReady).To(Equal(ds.Status.DesiredNumberScheduled))
-			err := workload.Get(ctx, client.ObjectKey{Namespace: "kube-system", Name: "calico-node"}, &appsv1.DaemonSet{})
-			g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the manifest-based calico-node is still there")
-		}, s.intervals("wait-cni")...).Should(Succeed())
+		ds := &appsv1.DaemonSet{}
+		Expect(workload.Get(ctx, client.ObjectKey{Namespace: "calico-system", Name: "calico-node"}, ds)).To(Succeed())
+		Expect(ds.Status.DesiredNumberScheduled).To(BeNumerically(">", 0))
+		Expect(ds.Status.NumberReady).To(Equal(ds.Status.DesiredNumberScheduled))
+		err = workload.Get(ctx, client.ObjectKey{Namespace: "kube-system", Name: "calico-node"}, &appsv1.DaemonSet{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the manifest-based calico-node is still there")
 		s.expectNetwork()
 
 		By("Unpinning the version")

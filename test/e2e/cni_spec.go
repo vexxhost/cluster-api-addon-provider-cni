@@ -277,11 +277,11 @@ func (s *cniSpec) machinesAt(g Gomega, version string) {
 	}
 }
 
-// controlPlaneVersions returns the kubelet versions of the control plane nodes.
-func (s *cniSpec) controlPlaneVersions(g Gomega) []string {
+// machineVersions returns the kubelet versions of every Machine in the cluster.
+func (s *cniSpec) machineVersions(g Gomega) []string {
 	machines := &clusterv1.MachineList{}
 	g.Expect(s.client().List(ctx, machines, client.InNamespace(s.namespace.Name), client.MatchingLabels{
-		clusterv1.ClusterNameLabel: s.cluster.Name, clusterv1.MachineControlPlaneLabel: "",
+		clusterv1.ClusterNameLabel: s.cluster.Name,
 	})).To(Succeed())
 	var versions []string
 	for _, m := range machines.Items {

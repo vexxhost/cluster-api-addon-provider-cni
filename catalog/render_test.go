@@ -61,13 +61,22 @@ func TestCiliumValues(t *testing.T) {
 	g.Expect(values).ToNot(HaveKey("kubeProxyReplacement"), "kube-proxy replacement is left to the chart default")
 	g.Expect(values).ToNot(HaveKey("image"), "images are left to the chart default")
 
-	values, err = c.Values(semver.MustParse("1.19.11"), renderInput(true, "registry.example.com/mirror"), nil)
+	values, err = c.Values(semver.MustParse("1.19.11"), renderInput(true, "registry.example.com/mirror/"), nil)
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(nested(t, values, "kubeProxyReplacement")).To(BeTrue())
 	g.Expect(nested(t, values, "k8sServiceHost")).To(Equal("10.0.0.10"))
 	g.Expect(nested(t, values, "k8sServicePort")).To(BeEquivalentTo(6443))
 	g.Expect(nested(t, values, "image", "repository")).To(Equal("registry.example.com/mirror/cilium"))
 	g.Expect(nested(t, values, "operator", "image", "repository")).To(Equal("registry.example.com/mirror/operator"))
+
+	// IPv6-only clusters disable IPv4.
+	ipv6Only := renderInput(false, "")
+	ipv6Only.IPv4PodCIDRs = nil
+	ipv6Only.IPv6PodCIDRs = []string{"fd00:10:244::/56"}
+	values, err = c.Values(semver.MustParse("1.19.11"), ipv6Only, nil)
+	g.Expect(err).ToNot(HaveOccurred())
+	g.Expect(nested(t, values, "ipv6", "enabled")).To(BeTrue())
+	g.Expect(nested(t, values, "ipv4", "enabled")).To(BeFalse())
 }
 
 func TestCalicoValues(t *testing.T) {
@@ -79,13 +88,20 @@ func TestCalicoValues(t *testing.T) {
 	values, err := c.Values(semver.MustParse("v3.33.1"), renderInput(false, ""), nil)
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(nested(t, values, "installation", "enabled")).To(BeTrue())
-	g.Expect(nested(t, values, "installation", "calicoNetwork")).To(BeNil(), "IP pools are left to the operator")
+	g.Expect(nested(t, values, "installation", "calicoNetwork")).To(BeNil(), "IP pools are left to the operator when spec.podCIDRs is unset")
 
-	values, err = c.Values(semver.MustParse("v3.33.1"), renderInput(true, "registry.example.com/mirror/"), nil)
+	explicit := renderInput(true, "registry.example.com/mirror/")
+	explicit.ExplicitPodCIDRs = true
+	explicit.IPv6PodCIDRs = []string{"fd00:10:244::/56"}
+	values, err = c.Values(semver.MustParse("v3.33.1"), explicit, nil)
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(nested(t, values, "installation", "registry")).To(Equal("registry.example.com/mirror/"))
 	g.Expect(nested(t, values, "tigeraOperator", "registry")).To(Equal("registry.example.com/mirror"))
 	g.Expect(nested(t, values, "installation", "calicoNetwork", "linuxDataplane")).To(Equal("BPF"))
+	g.Expect(nested(t, values, "installation", "calicoNetwork", "ipPools")).To(Equal([]any{
+		map[string]any{"cidr": "10.100.0.0/16"},
+		map[string]any{"cidr": "fd00:10:244::/56"},
+	}))
 	g.Expect(nested(t, values, "kubernetesServiceEndpoint", "port")).To(Equal("6443"))
 }
 
@@ -138,7 +154,14 @@ func TestCatalogsRenderWithUpstreamCharts(t *testing.T) {
 					g.Expect(manifest).To(ContainSubstring("kind: CustomResourceDefinition"))
 				}
 
-				for _, in := range []RenderInput{renderInput(false, ""), renderInput(true, "registry.example.com/mirror")} {
+				dualStack := renderInput(true, "registry.example.com/mirror/")
+				dualStack.ExplicitPodCIDRs = true
+				dualStack.IPv6PodCIDRs = []string{"fd00:10:244::/56"}
+				ipv6Only := renderInput(false, "")
+				ipv6Only.ExplicitPodCIDRs = true
+				ipv6Only.IPv4PodCIDRs = nil
+				ipv6Only.IPv6PodCIDRs = []string{"fd00:10:244::/56"}
+				for _, in := range []RenderInput{renderInput(false, ""), dualStack, ipv6Only} {
 					values, err := c.Values(m.version, in, nil)
 					g.Expect(err).ToNot(HaveOccurred())
 					manifest, err := charts.Render(ch, c.Release.Name, c.Release.Namespace, kube, values)

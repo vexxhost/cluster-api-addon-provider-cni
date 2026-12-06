@@ -28,6 +28,7 @@ import (
 
 	"github.com/Masterminds/semver/v3"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
@@ -68,10 +69,6 @@ func (h *Handlers) BeforeClusterUpgrade(ctx context.Context, req *runtimehooksv1
 	if !ok {
 		return
 	}
-	if !ready(cni) {
-		retry(&resp.CommonRetryResponse, "waiting for the %s rollout to finish", cat.Type)
-		return
-	}
 
 	steps := req.ControlPlaneUpgrades
 	if len(steps) == 0 {
@@ -79,6 +76,10 @@ func (h *Handlers) BeforeClusterUpgrade(ctx context.Context, req *runtimehooksv1
 	}
 	if err := followPlan(cat, cni.Spec.Version, observed, req.FromKubernetesVersion, steps); err != nil {
 		fail(&resp.CommonRetryResponse, "%s cannot follow this upgrade: %v", cat.Type, err)
+		return
+	}
+	if !ready(cni) {
+		retry(&resp.CommonRetryResponse, "waiting for the %s rollout to finish%s", cat.Type, readyDetail(cni))
 		return
 	}
 	succeed(&resp.CommonRetryResponse)
@@ -96,8 +97,58 @@ func (h *Handlers) BeforeControlPlaneUpgrade(ctx context.Context, req *runtimeho
 		fail(&resp.CommonRetryResponse, "invalid Kubernetes version %q: %v", req.ToKubernetesVersion, err)
 		return
 	}
+	var from *semver.Version
+	if req.FromKubernetesVersion != "" {
+		from, err = semver.NewVersion(req.FromKubernetesVersion)
+		if err != nil {
+			fail(&resp.CommonRetryResponse, "invalid Kubernetes version %q: %v", req.FromKubernetesVersion, err)
+			return
+		}
+	}
 
-	if cni.Annotations[cniv1.NextKubernetesVersionAnnotation] != req.ToKubernetesVersion {
+	// Match followPlan: only check upgradeability when the running CNI does
+	// not already support the target Kubernetes version.
+	if !cat.Supports(observed, to) {
+		kubes := []*semver.Version{to}
+		if from != nil {
+			kubes = []*semver.Version{from, to}
+		}
+		want, err := cat.Target(cni.Spec.Version, observed, kubes...)
+		if err != nil {
+			fail(&resp.CommonRetryResponse, "%s cannot follow Kubernetes %s: %v", cat.Type, req.ToKubernetesVersion, err)
+			return
+		}
+		if !cat.Supports(want, kubes...) {
+			if from != nil {
+				fail(&resp.CommonRetryResponse, "%s %s does not support both Kubernetes %s and %s; %s",
+					cat.Type, cat.Format(want), from, to, pinHint(cni.Spec.Version))
+			} else {
+				fail(&resp.CommonRetryResponse, "%s %s does not support Kubernetes %s; %s",
+					cat.Type, cat.Format(want), to, pinHint(cni.Spec.Version))
+			}
+			return
+		}
+		if _, err := cat.Path(observed, want); err != nil {
+			fail(&resp.CommonRetryResponse, "%s cannot upgrade to %s: %v", cat.Type, cat.Format(want), err)
+			return
+		}
+	}
+
+	// Distro/build-metadata or prerelease-to-GA updates on the same Kubernetes
+	// release do not change CNI compatibility; skip setting the annotation so
+	// the controller cannot delete it in a ping-pong loop.
+	if from != nil && !release(from).LessThan(release(to)) {
+		if !ready(cni) || !cat.Supports(observed, to) {
+			retry(&resp.CommonRetryResponse, "waiting for %s to support Kubernetes %s (running %s, target %s)%s",
+				cat.Type, req.ToKubernetesVersion, cni.Status.ObservedVersion, cni.Status.TargetVersion, readyDetail(cni))
+			return
+		}
+		succeed(&resp.CommonRetryResponse)
+		return
+	}
+
+	if (cni.Status.ObservedNextKubernetesVersion != req.ToKubernetesVersion || !cat.Supports(observed, to)) &&
+		cni.Annotations[cniv1.NextKubernetesVersionAnnotation] != req.ToKubernetesVersion {
 		base := cni.DeepCopy()
 		if cni.Annotations == nil {
 			cni.Annotations = map[string]string{}
@@ -111,9 +162,15 @@ func (h *Handlers) BeforeControlPlaneUpgrade(ctx context.Context, req *runtimeho
 		return
 	}
 
-	if !ready(cni) || !cat.Supports(observed, to) {
-		retry(&resp.CommonRetryResponse, "waiting for %s to support Kubernetes %s (running %s, target %s)",
-			cat.Type, req.ToKubernetesVersion, cni.Status.ObservedVersion, cni.Status.TargetVersion)
+	// Wait until the controller has reconciled the announced version so a
+	// hook retry cannot race an annotation-triggered CNI rollout.
+	if cni.Status.ObservedNextKubernetesVersion != req.ToKubernetesVersion || !ready(cni) || !cat.Supports(observed, to) {
+		detail := readyDetail(cni)
+		if detail == "" && !cat.Supports(observed, to) {
+			detail = compatibilityDetail(cni)
+		}
+		retry(&resp.CommonRetryResponse, "waiting for %s to support Kubernetes %s (running %s, target %s)%s",
+			cat.Type, req.ToKubernetesVersion, cni.Status.ObservedVersion, cni.Status.TargetVersion, detail)
 		return
 	}
 	succeed(&resp.CommonRetryResponse)
@@ -126,15 +183,15 @@ func (h *Handlers) BeforeWorkersUpgrade(ctx context.Context, req *runtimehooksv1
 		return
 	}
 	if !ready(cni) {
-		retry(&resp.CommonRetryResponse, "waiting for the %s rollout to %s to finish", cat.Type, cni.Status.TargetVersion)
+		retry(&resp.CommonRetryResponse, "waiting for the %s rollout to %s to finish%s", cat.Type, cni.Status.TargetVersion, readyDetail(cni))
 		return
 	}
 	succeed(&resp.CommonRetryResponse)
 }
 
 // load returns the Cluster's ClusterCNI, its catalog and running version. It
-// answers the hook itself and returns false when there is nothing to check
-// or the CNI is not installed yet.
+// answers the hook itself and returns false when there is nothing to check,
+// the ClusterCNI is in a terminal error state, or the CNI is not installed yet.
 func (h *Handlers) load(ctx context.Context, cluster *clusterv1.Cluster, resp *runtimehooksv1.CommonRetryResponse) (*cniv1.ClusterCNI, *catalog.Catalog, *semver.Version, bool) {
 	cni := &cniv1.ClusterCNI{}
 	if err := h.Client.Get(ctx, client.ObjectKeyFromObject(cluster), cni); err != nil {
@@ -151,8 +208,12 @@ func (h *Handlers) load(ctx context.Context, cluster *clusterv1.Cluster, resp *r
 		fail(resp, "no catalog for CNI type %q", cni.Spec.Type)
 		return nil, nil, nil, false
 	}
+	if msg, blocked := terminalReadyFailure(cni); blocked {
+		fail(resp, "%s is blocked (%s)", cat.Type, msg)
+		return nil, nil, nil, false
+	}
 	if cni.Status.ObservedVersion == "" {
-		retry(resp, "waiting for %s to be installed", cat.Type)
+		retry(resp, "waiting for %s to be installed%s", cat.Type, readyDetail(cni))
 		return nil, nil, nil, false
 	}
 	observed, err := semver.NewVersion(cni.Status.ObservedVersion)
@@ -161,6 +222,46 @@ func (h *Handlers) load(ctx context.Context, cluster *clusterv1.Cluster, resp *r
 		return nil, nil, nil, false
 	}
 	return cni, cat, observed, true
+}
+
+// terminalReadyFailure reports whether the ClusterCNI's Ready condition is
+// False for a non-transient reason that requires operator action.
+func terminalReadyFailure(cni *cniv1.ClusterCNI) (string, bool) {
+	if cni.Status.ObservedGeneration != cni.Generation {
+		return "", false
+	}
+	c := meta.FindStatusCondition(cni.Status.Conditions, cniv1.ReadyCondition)
+	if c == nil || c.Status != metav1.ConditionFalse {
+		return "", false
+	}
+	switch c.Reason {
+	case cniv1.NoUpgradePathReason,
+		cniv1.NoCompatibleVersionReason,
+		cniv1.DowngradeRejectedReason,
+		cniv1.UnknownVersionReason,
+		cniv1.ConflictingClusterResourceSetReason:
+		if c.Message != "" {
+			return c.Reason + ": " + c.Message, true
+		}
+		return c.Reason, true
+	}
+	return "", false
+}
+
+func readyDetail(cni *cniv1.ClusterCNI) string {
+	c := meta.FindStatusCondition(cni.Status.Conditions, cniv1.ReadyCondition)
+	if c == nil || c.Status == metav1.ConditionTrue || c.Message == "" {
+		return ""
+	}
+	return ": " + c.Message
+}
+
+func compatibilityDetail(cni *cniv1.ClusterCNI) string {
+	c := meta.FindStatusCondition(cni.Status.Conditions, cniv1.UpgradeCompatibleCondition)
+	if c == nil || c.Status == metav1.ConditionTrue || c.Message == "" {
+		return ""
+	}
+	return ": " + c.Message
 }
 
 // followPlan checks that for every control plane step the CNI can reach a
@@ -223,4 +324,9 @@ func retry(resp *runtimehooksv1.CommonRetryResponse, format string, args ...any)
 func fail(resp *runtimehooksv1.CommonRetryResponse, format string, args ...any) {
 	resp.Status = runtimehooksv1.ResponseStatusFailure
 	resp.Message = fmt.Sprintf(format, args...)
+}
+
+// release drops prerelease and build metadata from a Kubernetes version.
+func release(v *semver.Version) *semver.Version {
+	return semver.New(v.Major(), v.Minor(), v.Patch(), "", "")
 }

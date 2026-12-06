@@ -20,6 +20,7 @@ limitations under the License.
 package main
 
 import (
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"os"
@@ -87,6 +88,7 @@ var (
 	healthAddr                  string
 	webhookPort                 int
 	webhookCertDir              string
+	catalogDir                  string
 	managerOptions              = flags.ManagerOptions{}
 	logOptions                  = logs.NewOptions()
 )
@@ -141,6 +143,8 @@ func InitFlags(fs *pflag.FlagSet) {
 		"Port the lifecycle hook server listens on.")
 	fs.StringVar(&webhookCertDir, "webhook-cert-dir", "/tmp/k8s-webhook-server/serving-certs/",
 		"Directory with the serving certificate (tls.crt and tls.key) of the lifecycle hook server.")
+	fs.StringVar(&catalogDir, "catalog-dir", "",
+		"Optional directory of *.yaml catalog files that override or extend the built-in catalog.")
 
 	flags.AddManagerOptions(fs, &managerOptions)
 }
@@ -166,9 +170,17 @@ func main() {
 	ctrl.SetLogger(klog.Background())
 	setupLog.Info(fmt.Sprintf("Version: %s (git commit: %s)", version.Get().String(), version.Get().GitCommit))
 
-	catalogs, err := catalog.Builtin()
+	var (
+		catalogs catalog.Catalogs
+		err      error
+	)
+	if catalogDir != "" {
+		catalogs, err = catalog.LoadWithOverrides(os.DirFS(catalogDir))
+	} else {
+		catalogs, err = catalog.Builtin()
+	}
 	if err != nil {
-		setupLog.Error(err, "Invalid built-in catalog")
+		setupLog.Error(err, "Invalid CNI catalog", "catalogDir", catalogDir)
 		os.Exit(1)
 	}
 
@@ -178,7 +190,7 @@ func main() {
 	restConfig.UserAgent = remote.DefaultClusterAPIUserAgent(controllers.ControllerName)
 	restConfig.WarningHandler = apiwarnings.DefaultHandler(klog.Background().WithName("API Server Warning"))
 
-	_, metricsOptions, err := flags.GetManagerOptions(managerOptions)
+	tlsOptions, metricsOptions, err := flags.GetManagerOptions(managerOptions)
 	if err != nil {
 		setupLog.Error(err, "Unable to start manager: invalid flags")
 		os.Exit(1)
@@ -257,22 +269,17 @@ func main() {
 		os.Exit(1)
 	}
 
-	runtimeCatalog := runtimecatalog.New()
-	if err := runtimehooksv1.AddToCatalog(runtimeCatalog); err != nil {
-		setupLog.Error(err, "Unable to build the runtime hook catalog")
-		os.Exit(1)
-	}
-	hookServer, err := server.New(server.Options{Catalog: runtimeCatalog, Port: webhookPort, CertDir: webhookCertDir})
+	hookServer, err := newHookServer(catalogs, mgr.GetClient(), webhookPort, webhookCertDir, tlsOptions)
 	if err != nil {
 		setupLog.Error(err, "Unable to create the lifecycle hook server")
 		os.Exit(1)
 	}
-	if err := (&hooks.Handlers{Client: mgr.GetClient(), Catalogs: catalogs}).Register(hookServer); err != nil {
-		setupLog.Error(err, "Unable to register lifecycle hooks")
-		os.Exit(1)
-	}
 	if err := mgr.Add(hookServer); err != nil {
 		setupLog.Error(err, "Unable to add the lifecycle hook server")
+		os.Exit(1)
+	}
+	if err := mgr.AddReadyzCheck("webhook", hookServer.StartedChecker()); err != nil {
+		setupLog.Error(err, "Unable to create webhook ready check")
 		os.Exit(1)
 	}
 
@@ -281,6 +288,26 @@ func main() {
 		setupLog.Error(err, "Problem running manager")
 		os.Exit(1)
 	}
+}
+
+func newHookServer(catalogs catalog.Catalogs, c client.Client, port int, certDir string, tlsOpts []func(*tls.Config)) (*server.Server, error) {
+	runtimeCatalog := runtimecatalog.New()
+	if err := runtimehooksv1.AddToCatalog(runtimeCatalog); err != nil {
+		return nil, fmt.Errorf("building the runtime hook catalog: %w", err)
+	}
+	hookServer, err := server.New(server.Options{
+		Catalog: runtimeCatalog,
+		Port:    port,
+		CertDir: certDir,
+		TLSOpts: tlsOpts,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := (&hooks.Handlers{Client: c, Catalogs: catalogs}).Register(hookServer); err != nil {
+		return nil, fmt.Errorf("registering lifecycle hooks: %w", err)
+	}
+	return hookServer, nil
 }
 
 // managerCacheOptions caches only Cluster API kubeconfig Secrets and drops the

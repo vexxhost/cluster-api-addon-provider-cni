@@ -77,11 +77,12 @@ const (
 )
 
 // ClusterCNISpec defines the desired CNI of a Cluster.
-// +kubebuilder:validation:XValidation:rule="has(self.chartRepository) == has(oldSelf.chartRepository) && (!has(self.chartRepository) || self.chartRepository == oldSelf.chartRepository)",message="chartRepository is immutable"
+// +kubebuilder:validation:XValidation:rule="(has(self.chartRepository) ? self.chartRepository : \"\") == (has(oldSelf.chartRepository) ? oldSelf.chartRepository : \"\")",message="chartRepository is immutable"
 type ClusterCNISpec struct {
-	// type is the CNI to install.
+	// type is the CNI to install, matching a loaded catalog entry (for example
+	// "cilium" or "calico").
 	// +required
-	// +kubebuilder:validation:Enum=cilium;calico
+	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="type is immutable"
 	Type string `json:"type"`
 
@@ -113,12 +114,48 @@ type ClusterCNISpec struct {
 	// +optional
 	ChartRepository string `json:"chartRepository,omitempty"`
 
+	// chartCredentials references a Secret in the same namespace containing
+	// credentials for a private chart repository (for example, an OCI Docker
+	// config JSON file).
+	// +optional
+	ChartCredentials *ChartCredentials `json:"chartCredentials,omitempty"`
+
+	// chartTLSConfig configures TLS verification for the Helm chart repository.
+	// +optional
+	ChartTLSConfig *ChartTLSConfig `json:"chartTLSConfig,omitempty"`
+
 	// providerConfig holds Helm values merged over the values the controller
 	// renders, for settings that the fields above do not cover.
 	// +optional
 	// +kubebuilder:pruning:PreserveUnknownFields
 	// +kubebuilder:validation:Type=object
 	ProviderConfig *apiextensionsv1.JSON `json:"providerConfig,omitempty"`
+}
+
+// ChartCredentials references a Secret in the same namespace containing
+// credentials for a private chart repository.
+type ChartCredentials struct {
+	// secretName is the name of the Secret in the same namespace as the ClusterCNI.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	SecretName string `json:"secretName"`
+
+	// key is the key in the Secret holding the credentials.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	Key string `json:"key"`
+}
+
+// ChartTLSConfig configures TLS verification for the Helm chart repository.
+type ChartTLSConfig struct {
+	// caSecretName is the name of a Secret in the same namespace containing a
+	// PEM-encoded CA certificate bundle at the key "ca.crt".
+	// +optional
+	CASecretName string `json:"caSecretName,omitempty"`
+
+	// insecureSkipTLSVerify skips verification of the chart repository's TLS certificate.
+	// +optional
+	InsecureSkipTLSVerify bool `json:"insecureSkipTLSVerify,omitempty"`
 }
 
 // ClusterCNIStatus defines the observed state of a ClusterCNI.
@@ -138,6 +175,12 @@ type ClusterCNIStatus struct {
 	// observedGeneration is the latest generation observed by the controller.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// observedNextKubernetesVersion is the value of the
+	// cni.vexxhost.com/next-kubernetes-version annotation last observed by the
+	// controller.
+	// +optional
+	ObservedNextKubernetesVersion string `json:"observedNextKubernetesVersion,omitempty"`
 
 	// conditions represent the observations of the ClusterCNI's current state.
 	// +optional

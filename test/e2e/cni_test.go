@@ -92,14 +92,15 @@ var _ = Describe("Calico through a chained Kubernetes upgrade with lifecycle hoo
 
 		cat := s.catalogs["calico"]
 		Eventually(func(g Gomega) {
-			// At no point may a control plane node run a version the CNI does
-			// not support: the hooks hold each step until it does.
+			// At no point may any node (control plane or worker) run a version
+			// the CNI does not support: the hooks hold each step and the
+			// controller respects the minimum running node version.
 			cni := s.getCNI(g)
 			if cni.Status.ObservedVersion != "" {
 				observed := semver.MustParse(cni.Status.ObservedVersion)
-				for _, kubelet := range s.controlPlaneVersions(g) {
+				for _, kubelet := range s.machineVersions(g) {
 					if !cat.Supports(observed, semver.MustParse(kubelet)) {
-						StopTrying("a control plane node runs " + kubelet + " while Calico runs " + cni.Status.ObservedVersion).Now()
+						StopTrying("a node runs " + kubelet + " while Calico runs " + cni.Status.ObservedVersion).Now()
 					}
 				}
 			}
@@ -147,6 +148,15 @@ var _ = Describe("Calico on a cluster without a ClusterClass [KCP]", func() {
 		framework.WaitForControlPlaneMachinesToBeUpgraded(ctx, framework.WaitForControlPlaneMachinesToBeUpgradedInput{
 			Lister: s.client(), Cluster: s.cluster, MachineCount: 1, KubernetesUpgradeVersion: to,
 		}, s.intervals("wait-upgrade")...)
+
+		md := &clusterv1.MachineDeployment{}
+		Expect(s.client().Get(ctx, client.ObjectKey{Namespace: s.namespace.Name, Name: s.cluster.Name + "-md-0"}, md)).To(Succeed())
+		baseMD := md.DeepCopy()
+		md.Spec.Template.Spec.Version = to
+		Expect(s.client().Patch(ctx, md, client.MergeFrom(baseMD))).To(Succeed())
+		Eventually(func(g Gomega) {
+			s.machinesAt(g, to)
+		}, s.intervals("wait-upgrade")...).Should(Succeed())
 
 		By("Checking the annotation is cleared and Calico follows the new version")
 		Eventually(func(g Gomega) {
@@ -205,7 +215,9 @@ var _ = Describe("A catalog minor [Catalog]", func() {
 		if k8s == "" {
 			k8s = fallback
 		}
-		Expect(k8s).ToNot(BeEmpty(), "no Kubernetes version in the e2e config supports %s %s", cniType, minor)
+		if k8s == "" {
+			Skip("no Kubernetes version in the e2e config supports legacy minor " + cniType + " " + minor)
+		}
 
 		if previous == nil {
 			By("Installing " + cniType + " " + cat.Format(target) + " on Kubernetes " + k8s)
